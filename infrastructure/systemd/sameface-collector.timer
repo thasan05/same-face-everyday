@@ -1,0 +1,11 @@
+[Unit]
+Description=Run SAME.FACE.EVERYDAY Google Drive Collector every 6 hours
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=6h
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

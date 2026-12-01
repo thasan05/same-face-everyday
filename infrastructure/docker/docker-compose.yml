@@ -1,0 +1,22 @@
+services:
+  archive-worker:
+    build:
+      context: ../..
+      dockerfile: infrastructure/docker/archive-engine.Dockerfile
+    env_file:
+      - ../../.env
+    volumes:
+      - ../../data:/var/lib/sameface/data
+    restart: unless-stopped
+    command: ["python", "-m", "collectors.worker"]
+
+  archive-collector:
+    build:
+      context: ../..
+      dockerfile: infrastructure/docker/archive-engine.Dockerfile
+    env_file:
+      - ../../.env
+    volumes:
+      - ../../data:/var/lib/sameface/data
+    profiles: ["collector"]
+    command: ["python", "cli.py", "process"]

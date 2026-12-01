@@ -1,0 +1,58 @@
+# Never commit Instagram exports, personal photos, or secrets
+*.zip
+*.tar.gz
+*.mp4
+*.mov
+*.jpg
+*.jpeg
+*.png
+*.webp
+!apps/web/public/brand/*.svg
+
+# Local data and generated reports containing personal media metadata
+/data/
+/exports/
+/media/
+/storage/
+services/archive-engine/reports/output/
+
+# Environment & credentials
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+*.pem
+*.key
+credentials*.json
+token*.json
+rclone.conf
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.pytest_tmp/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+.vercel
+*.tsbuildinfo
+npm-debug.log*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

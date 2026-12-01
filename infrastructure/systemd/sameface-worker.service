@@ -1,0 +1,17 @@
+[Unit]
+Description=SAME.FACE.EVERYDAY Persistent Archive Processing Worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sameface
+Group=sameface
+WorkingDirectory=/opt/same-face-everyday/services/archive-engine
+EnvironmentFile=/opt/sameface-everyday/.env
+ExecStart=/opt/sameface-everyday/services/archive-engine/.venv/bin/python -m collectors.worker
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
