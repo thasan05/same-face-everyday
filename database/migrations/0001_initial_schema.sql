@@ -299,7 +299,7 @@ select
   p.instagram_media_id,
   p.day_number,
   p.capture_date,
-  coalesce(nullif(do.corrected_caption, ''), p.original_caption) as display_caption,
+  coalesce(nullif(ov.corrected_caption, ''), p.original_caption) as display_caption,
   p.original_caption,
   p.parsed_extra_text,
   p.verification_status,
@@ -307,7 +307,7 @@ select
   coalesce(pm.camera_metadata, '{}'::jsonb) as camera_metadata
 from public.photos p
 left join public.photo_metadata pm on pm.photo_id = p.id
-left join public.date_overrides do on do.instagram_media_id = p.instagram_media_id and do.active = true
+left join public.date_overrides ov on ov.instagram_media_id = p.instagram_media_id and ov.active = true
 where p.publication_status = 'published'
   and p.verification_status = 'verified';
 

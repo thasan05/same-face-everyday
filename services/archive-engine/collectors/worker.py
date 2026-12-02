@@ -151,10 +151,12 @@ def process_one_job(
 
 
 def build_storage_from_env(data_dir: Path) -> StorageBackend:
-    if os.environ.get("R2_ENDPOINT_URL") and os.environ.get("R2_ACCESS_KEY_ID"):
+    r2_ep = os.environ.get("R2_ENDPOINT_URL", "")
+    r2_key = os.environ.get("R2_ACCESS_KEY_ID", "")
+    if r2_ep and r2_key and "YOUR_ACCOUNT_ID" not in r2_ep and "CHANGE_ME" not in r2_key:
         return R2StorageBackend(
-            endpoint_url=os.environ["R2_ENDPOINT_URL"],
-            access_key_id=os.environ["R2_ACCESS_KEY_ID"],
+            endpoint_url=r2_ep,
+            access_key_id=r2_key,
             secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
             bucket_map={
                 "originals": os.environ.get("R2_BUCKET_ORIGINALS", "sameface-originals"),
@@ -164,10 +166,12 @@ def build_storage_from_env(data_dir: Path) -> StorageBackend:
                 "contact-sheets": os.environ.get("R2_BUCKET_CONTACT_SHEETS", "sameface-contact-sheets"),
             },
         )
-    if os.environ.get("NEXT_PUBLIC_SUPABASE_URL") and os.environ.get("SUPABASE_SERVICE_ROLE_KEY"):
+    sb_url = os.environ.get("NEXT_PUBLIC_SUPABASE_URL", "")
+    sb_key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
+    if sb_url and sb_key and "YOUR_PROJECT_REF" not in sb_url and "CHANGE_ME" not in sb_key:
         return SupabaseStorageBackend(
-            supabase_url=os.environ["NEXT_PUBLIC_SUPABASE_URL"],
-            service_role_key=os.environ["SUPABASE_SERVICE_ROLE_KEY"],
+            supabase_url=sb_url,
+            service_role_key=sb_key,
         )
     return LocalBucketStorage(data_dir / "buckets")
 

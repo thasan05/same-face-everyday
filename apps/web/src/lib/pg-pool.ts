@@ -8,8 +8,9 @@ export function getPgPool(): Pool | null {
   if (!pgPool) {
     pgPool = new Pool({
       connectionString: url,
-      max: 10,
+      max: process.env.VERCEL ? 5 : 10,
       idleTimeoutMillis: 30_000,
+      ssl: url.includes("supabase.") ? { rejectUnauthorized: false } : undefined,
     });
   }
   return pgPool;

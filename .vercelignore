@@ -1,0 +1,23 @@
+# Keep production Vercel uploads free of private archives, binaries, and local caches
+/data/
+/exports/
+/media/
+/storage/
+*.zip
+*.tar.gz
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.mp4
+*.mov
+.env
+.env.*
+.venv/
+venv/
+.pytest_cache/
+.pytest_tmp/
+__pycache__/
+services/archive-engine/reports/output/
+node_modules/
+.next/

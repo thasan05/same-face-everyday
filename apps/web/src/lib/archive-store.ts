@@ -176,13 +176,13 @@ export async function listPublicPhotos(filters?: {
     const { rows } = await pool.query(
       `
       SELECT p.id, p.instagram_media_id, p.day_number, to_char(p.capture_date, 'YYYY-MM-DD') AS capture_date,
-             COALESCE(NULLIF(do.corrected_caption, ''), p.original_caption) AS display_caption,
+             COALESCE(NULLIF(ov.corrected_caption, ''), p.original_caption) AS display_caption,
              p.parsed_extra_text,
              p.verification_status, p.publication_status,
              COALESCE(pm.camera_metadata, '{}'::jsonb) AS camera_metadata
       FROM public.photos p
       LEFT JOIN public.photo_metadata pm ON pm.photo_id = p.id
-      LEFT JOIN public.date_overrides do ON do.instagram_media_id = p.instagram_media_id AND do.active = true
+      LEFT JOIN public.date_overrides ov ON ov.instagram_media_id = p.instagram_media_id AND ov.active = true
       WHERE ${clauses.join(" AND ")}
       ORDER BY p.day_number ASC, p.capture_date ASC
       `,
@@ -247,13 +247,13 @@ export async function listPublicPhotos(filters?: {
       .prepare(
         `
       SELECT p.id, p.instagram_media_id, p.day_number, p.capture_date,
-             COALESCE(NULLIF(do.corrected_caption, ''), p.original_caption) AS display_caption,
+             COALESCE(NULLIF(ov.corrected_caption, ''), p.original_caption) AS display_caption,
              p.parsed_extra_text,
              p.verification_status, p.publication_status,
              COALESCE(pm.camera_metadata, '{}') AS camera_metadata
       FROM photos p
       LEFT JOIN photo_metadata pm ON pm.photo_id = p.id
-      LEFT JOIN date_overrides do ON do.instagram_media_id = p.instagram_media_id AND do.active = 1
+      LEFT JOIN date_overrides ov ON ov.instagram_media_id = p.instagram_media_id AND ov.active = 1
       WHERE ${clauses.join(" AND ")}
       ORDER BY p.day_number ASC, p.capture_date ASC
     `
@@ -587,10 +587,10 @@ export async function getAdminOverview(): Promise<AdminOverviewPayload> {
       pool.query(
         `SELECT p.*, to_char(p.capture_date, 'YYYY-MM-DD') AS capture_date_str,
                 to_char(p.caption_date, 'YYYY-MM-DD') AS caption_date_str,
-                do.reason AS override_reason,
-                do.corrected_caption AS corrected_caption
+                ov.reason AS override_reason,
+                ov.corrected_caption AS corrected_caption
          FROM public.photos p
-         LEFT JOIN public.date_overrides do ON do.instagram_media_id = p.instagram_media_id AND do.active = true
+         LEFT JOIN public.date_overrides ov ON ov.instagram_media_id = p.instagram_media_id AND ov.active = true
          ORDER BY COALESCE(p.day_number, 999999) ASC, p.capture_date ASC`
       ),
       pool.query("SELECT photo_id, asset_kind, bucket, storage_key, width, height, byte_size FROM public.photo_assets"),
@@ -818,9 +818,9 @@ export async function getAdminOverview(): Promise<AdminOverviewPayload> {
     const photoRows = db
       .prepare(
         `
-      SELECT p.*, do.reason AS override_reason, do.corrected_caption AS corrected_caption
+      SELECT p.*, ov.reason AS override_reason, ov.corrected_caption AS corrected_caption
       FROM photos p
-      LEFT JOIN date_overrides do ON do.instagram_media_id = p.instagram_media_id AND do.active = 1
+      LEFT JOIN date_overrides ov ON ov.instagram_media_id = p.instagram_media_id AND ov.active = 1
       ORDER BY COALESCE(p.day_number, 999999) ASC, p.capture_date ASC
     `
       )

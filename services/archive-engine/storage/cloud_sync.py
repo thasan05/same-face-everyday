@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import mimetypes
 from pathlib import Path
@@ -367,22 +368,33 @@ def sync_local_archive_to_cloud(
                     ),
                 )
 
-    # 8. Upload local bucket files to cloud storage idempotently
+    # 8. Upload local bucket files to cloud storage idempotently with bounded parallelism
     ensure_fn = getattr(storage, "ensure_buckets", None)
     if callable(ensure_fn):
         ensure_fn()
     local_storage = LocalBucketStorage(data_dir / "buckets")
-    uploaded = 0
+    tasks: list[tuple[str, str]] = []
     skipped = 0
     for bucket in ALLOWED_BUCKETS:
         existing_remote = set() if force_upload else set(storage.list_keys(bucket))
         for key in local_storage.list_keys(bucket):
             if key in existing_remote:
                 skipped += 1
-                continue
-            raw = local_storage.get_bytes(bucket, key)
-            storage.put_bytes(bucket, key, raw, content_type=_guess_mime(key))
-            uploaded += 1
+            else:
+                tasks.append((bucket, key))
+
+    def _upload_one(item: tuple[str, str]) -> None:
+        bkt, k = item
+        raw = local_storage.get_bytes(bkt, k)
+        storage.put_bytes(bkt, k, raw, content_type=_guess_mime(k))
+
+    uploaded = 0
+    if tasks:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(_upload_one, t) for t in tasks]
+            for fut in as_completed(futs):
+                fut.result()
+                uploaded += 1
 
     return {
         "photos_synced": len(photo_rows),
