@@ -4,10 +4,14 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireAdminSession } from "@/lib/admin-auth";
 import { resolveDataDir } from "@/lib/archive-store";
 import { runArchiveEngineCli } from "@/lib/engine-runner";
+import { isServerlessRuntime, SERVERLESS_IMPORT_NOTE } from "@/lib/runtime";
 
 export async function POST(req: NextRequest) {
   const auth = await requireAdminSession();
   if (auth instanceof NextResponse) return auth;
+  if (isServerlessRuntime()) {
+    return NextResponse.json({ error: SERVERLESS_IMPORT_NOTE }, { status: 501 });
+  }
 
   const contentType = req.headers.get("content-type") || "";
   const dataDir = resolveDataDir();

@@ -17,6 +17,7 @@ from storage.buckets import (
 from storage.db import SQLiteArchiveRepository
 from importers.pipeline import (
     apply_owner_nov2026_fixes,
+    sync_public_assets,
     apply_owner_override,
     preview_import,
     run_import,
@@ -135,10 +136,10 @@ def test_reimport_is_idempotent_and_preserves_owner_overrides_and_original_files
     assert photos_before["288b"]["verification_status"] == "conflict"
     assert photos_before["288b"]["publication_status"] == "pending"
 
-    # Original bytes are stored untouched, and public display image has EXIF stripped
+    # Original bytes are stored untouched; unpublished photos get no public copies
     assert storage.get_bytes("originals", "288a.jpg") == raw_288a
-    display_bytes = storage.get_bytes("public-photos", "display/288a.jpg")
-    assert b"Exif\x00\x00" not in display_bytes
+    assert not storage.exists("public-photos", "display/288a.jpg")
+    assert not storage.exists("public-photos", "thumb/288b.jpg")
 
     # Owner resolves 288b -> Day 298, Oct 25
     apply_owner_override(
@@ -158,6 +159,12 @@ def test_reimport_is_idempotent_and_preserves_owner_overrides_and_original_files
     assert photos_after_fix["288b"]["publication_status"] == "published"
     assert photos_after_fix["288a"]["verification_status"] == "verified"
     assert photos_after_fix["288a"]["publication_status"] == "published"
+
+    # Once published, EXIF-free public copies are built from the originals
+    sync_res = sync_public_assets(repo, storage)
+    assert sync_res["public_copies_created"] == 2
+    display_bytes = storage.get_bytes("public-photos", "display/288a.jpg")
+    assert b"Exif\x00\x00" not in display_bytes
 
     # Re-importing the exact same ZIP does not duplicate rows or erase the manual fix
     res2 = run_import(zip_path, repo=repo, storage=storage)

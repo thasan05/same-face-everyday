@@ -7,8 +7,11 @@ Wants=network-online.target
 Type=oneshot
 User=sameface
 Group=sameface
+# Repository checkout lives at /opt/same-face-everyday (see docs/DEPLOYMENT.md).
 WorkingDirectory=/opt/same-face-everyday/services/archive-engine
-EnvironmentFile=/opt/sameface-everyday/.env
-ExecStart=/opt/sameface-everyday/services/archive-engine/.venv/bin/python -c "import os; from pathlib import Path; from collectors.gdrive import DriveCollectorService, GoogleDriveAPIClient, RcloneDriveClient; from collectors.worker import build_storage_from_env; from notifications.notifier import NotificationConfig, NotificationDispatcher; from storage.db import SQLiteArchiveRepository; d = Path(os.environ.get('ARCHIVE_DATA_DIR', '/var/lib/sameface/data')); repo = SQLiteArchiveRepository(d / 'archive.db'); storage = build_storage_from_env(d); client = RcloneDriveClient(os.environ.get('RCLONE_REMOTE_NAME', 'gdrive_sameface')) if os.environ.get('GDRIVE_AUTH_METHOD') == 'rclone' else GoogleDriveAPIClient(os.environ['GDRIVE_CLIENT_ID'], os.environ['GDRIVE_CLIENT_SECRET'], os.environ['GDRIVE_REFRESH_TOKEN']); notif = NotificationDispatcher(NotificationConfig(telegram_bot_token=os.environ.get('TELEGRAM_BOT_TOKEN',''), telegram_chat_id=os.environ.get('TELEGRAM_CHAT_ID',''), smtp_host=os.environ.get('SMTP_HOST',''), email_to=os.environ.get('ALERT_EMAIL_TO',''), log_path=d / 'notifications.jsonl')); DriveCollectorService(client, repo, storage, d / 'staging', notifier=notif).collect_once()"
+EnvironmentFile=/opt/same-face-everyday/.env
+# ARCHIVE_BACKEND, DATABASE_URL, GDRIVE_*, TELEGRAM_*, SMTP_* (incl. port, user, password)
+# and NOTIFICATION_CHANNEL are all read from .env by `cli.py collect`.
+ExecStart=/opt/same-face-everyday/services/archive-engine/.venv/bin/python cli.py collect
 StandardOutput=journal
 StandardError=journal

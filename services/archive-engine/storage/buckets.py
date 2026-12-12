@@ -435,11 +435,60 @@ class SupabaseStorageBackend:
         return usage
 
 
+def _placeholder(value: str) -> bool:
+    return not value or "YOUR_" in value or "CHANGE_ME" in value
+
+
+def build_cloud_storage_from_env() -> StorageBackend | None:
+    """R2 when configured, else Supabase Storage when configured, else None."""
+    r2_ep = os.environ.get("R2_ENDPOINT_URL", "")
+    r2_key = os.environ.get("R2_ACCESS_KEY_ID", "")
+    if not _placeholder(r2_ep) and not _placeholder(r2_key):
+        return R2StorageBackend(
+            endpoint_url=r2_ep,
+            access_key_id=r2_key,
+            secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+            bucket_map={
+                "originals": os.environ.get("R2_BUCKET_ORIGINALS", "sameface-originals"),
+                "public-photos": os.environ.get("R2_BUCKET_PUBLIC", "sameface-public-photos"),
+                "processed": os.environ.get("R2_BUCKET_PROCESSED", "sameface-processed"),
+                "films": os.environ.get("R2_BUCKET_FILMS", "sameface-films"),
+                "contact-sheets": os.environ.get("R2_BUCKET_CONTACT_SHEETS", "sameface-contact-sheets"),
+            },
+        )
+    sb_url = os.environ.get("NEXT_PUBLIC_SUPABASE_URL", "")
+    sb_key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
+    if not _placeholder(sb_url) and not _placeholder(sb_key):
+        return SupabaseStorageBackend(supabase_url=sb_url, service_role_key=sb_key)
+    return None
+
+
+def build_storage(data_dir: str | Path, backend: str | None = None) -> StorageBackend:
+    """Pick object storage that matches the database backend.
+
+    `local` always uses the folders under data/buckets, even when cloud keys are present
+    in .env, so a local SQLite archive never points at objects it cannot serve.
+    `cloud` requires R2 or Supabase Storage credentials.
+    """
+    from storage.db import archive_backend
+
+    backend = backend or archive_backend()
+    if backend == "cloud":
+        cloud = build_cloud_storage_from_env()
+        if cloud is None:
+            raise RuntimeError(
+                "ARCHIVE_BACKEND=cloud needs R2_* or NEXT_PUBLIC_SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY"
+            )
+        return cloud
+    return LocalBucketStorage(Path(data_dir) / "buckets")
+
+
 def create_backup_archive(
     storage: StorageBackend,
     db_path: Path | None,
     backup_zip_path: str | Path,
     buckets: tuple[str, ...] = ("originals", "public-photos", "processed", "films", "contact-sheets"),
+    db_tables: dict[str, list[dict[str, object]]] | None = None,
 ) -> dict[str, object]:
     """Create a verifiable ZIP backup of bucket objects and database snapshot."""
     target = Path(backup_zip_path)
@@ -468,6 +517,12 @@ def create_backup_archive(
             zf.writestr("database/archive.db", db_bytes)
             manifest["db_included"] = True
             manifest["db_sha256"] = hashlib.sha256(db_bytes).hexdigest()
+        elif db_tables is not None:
+            # Cloud backend: a JSON export of every archive table.
+            tables_bytes = json.dumps(db_tables, indent=1, default=str).encode("utf-8")
+            zf.writestr("database/tables.json", tables_bytes)
+            manifest["db_tables_included"] = True
+            manifest["db_tables_sha256"] = hashlib.sha256(tables_bytes).hexdigest()
 
         for bucket in buckets:
             bucket_manifest[bucket] = {}

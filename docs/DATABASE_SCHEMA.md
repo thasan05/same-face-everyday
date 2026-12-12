@@ -1,6 +1,8 @@
 # Database Schema Reference
 
-Canonical SQL migration lives in `database/migrations/0001_initial_schema.sql`.
+Canonical SQL lives in `database/migrations/` (`0001_initial_schema.sql`, `0002_storage_buckets.sql`).
+Apply with `python cli.py db-migrate`. The SQLite mirror used in local mode and by the web tests is
+`services/archive-engine/storage/sqlite_schema.sql`; keep column names in sync.
 
 ## Core Tables
 

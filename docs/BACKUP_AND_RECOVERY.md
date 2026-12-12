@@ -13,7 +13,7 @@ cd services/archive-engine
 python cli.py backup /var/backups/sameface/backup-$(date +%F).zip
 ```
 
-`create_backup_archive` performs an atomic SQLite online snapshot (`sqlite3.Connection.backup`) for local DBs, hashes every bucket object with SHA-256, writes `manifest.json`, and atomically commits the backup archive.
+`create_backup_archive` performs an atomic SQLite online snapshot (`sqlite3.Connection.backup`) for local DBs, hashes every bucket object with SHA-256, writes `manifest.json`, and atomically commits the backup archive. With `ARCHIVE_BACKEND=cloud` the ZIP holds `database/tables.json` (every archive table) instead of the SQLite file; keep `pg_dump` as the primary Postgres backup.
 
 For Supabase PostgreSQL in production, combine off-site `pg_dump` snapshots with R2 bucket replication (`rclone sync r2:sameface-originals off_site_remote:sameface-originals`):
 

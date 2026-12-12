@@ -14,8 +14,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app/services/archive-engine
 
+# Dependencies first so code edits do not reinstall them.
 COPY services/archive-engine/pyproject.toml ./
 COPY services/archive-engine/ ./
+# Migrations are needed by `cli.py db-migrate` and `sync-cloud`.
+COPY database/ /app/database/
 
 RUN pip install --no-cache-dir --upgrade pip \
   && pip install --no-cache-dir -e .

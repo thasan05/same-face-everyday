@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from decimal import Decimal
 import json
+import os
 from pathlib import Path
 import sqlite3
 from typing import Any, Iterator
@@ -19,162 +21,43 @@ def _new_uuid() -> str:
     return str(uuid.uuid4())
 
 
-_SQLITE_SCHEMA = """
-PRAGMA foreign_keys = ON;
-PRAGMA journal_mode = WAL;
+_SQLITE_SCHEMA_PATH = Path(__file__).with_name("sqlite_schema.sql")
 
-CREATE TABLE IF NOT EXISTS imports (
-  id TEXT PRIMARY KEY,
-  source_name TEXT NOT NULL,
-  source_type TEXT NOT NULL,
-  source_drive_id TEXT,
-  source_checksum TEXT NOT NULL,
-  import_status TEXT NOT NULL,
-  started_at TEXT NOT NULL,
-  completed_at TEXT,
-  records_found INTEGER NOT NULL DEFAULT 0,
-  records_added INTEGER NOT NULL DEFAULT 0,
-  records_skipped INTEGER NOT NULL DEFAULT 0,
-  warnings_count INTEGER NOT NULL DEFAULT 0,
-  audit_summary TEXT NOT NULL DEFAULT '{}',
-  error_details TEXT,
-  created_at TEXT NOT NULL
-);
 
-CREATE TABLE IF NOT EXISTS photos (
-  id TEXT PRIMARY KEY,
-  instagram_media_id TEXT NOT NULL UNIQUE,
-  day_number INTEGER,
-  capture_date TEXT,
-  caption_date TEXT,
-  published_at TEXT,
-  published_at_raw TEXT,
-  timestamp_provenance TEXT NOT NULL DEFAULT 'instagram_html_export_unlabeled_tz',
-  original_caption TEXT NOT NULL DEFAULT '',
-  parsed_extra_text TEXT,
-  detected_caption_format TEXT,
-  parsing_status TEXT NOT NULL DEFAULT 'unrecognized',
-  parsing_confidence REAL NOT NULL DEFAULT 0.0,
-  parser_version TEXT NOT NULL DEFAULT '1.0.0',
-  source_export_id TEXT REFERENCES imports(id) ON DELETE SET NULL,
-  source_filename TEXT NOT NULL,
-  sha256 TEXT NOT NULL,
-  perceptual_hash TEXT,
-  verification_status TEXT NOT NULL DEFAULT 'needs_review',
-  publication_status TEXT NOT NULL DEFAULT 'pending',
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
+def load_sqlite_schema() -> str:
+    """Return the SQLite schema shared with the web app's test fixture."""
+    return _SQLITE_SCHEMA_PATH.read_text(encoding="utf-8")
 
-CREATE INDEX IF NOT EXISTS photos_day_number_idx ON photos (day_number);
-CREATE INDEX IF NOT EXISTS photos_capture_date_idx ON photos (capture_date);
 
-CREATE TABLE IF NOT EXISTS photo_assets (
-  id TEXT PRIMARY KEY,
-  photo_id TEXT REFERENCES photos(id) ON DELETE CASCADE,
-  asset_kind TEXT NOT NULL,
-  bucket TEXT NOT NULL,
-  storage_key TEXT NOT NULL,
-  mime_type TEXT NOT NULL,
-  width INTEGER,
-  height INTEGER,
-  byte_size INTEGER NOT NULL DEFAULT 0,
-  sha256 TEXT NOT NULL,
-  is_public INTEGER NOT NULL DEFAULT 0,
-  metadata TEXT NOT NULL DEFAULT '{}',
-  created_at TEXT NOT NULL,
-  UNIQUE (bucket, storage_key)
-);
+def default_settings_from_env() -> dict[str, Any]:
+    """Seed values for the project_settings row, taken from the environment when set.
 
-CREATE INDEX IF NOT EXISTS photo_assets_photo_id_idx ON photo_assets (photo_id);
+    These only apply when the settings row is first created; afterwards the admin
+    console (or `update_settings`) is the source of truth.
+    """
 
-CREATE TABLE IF NOT EXISTS photo_metadata (
-  id TEXT PRIMARY KEY,
-  photo_id TEXT NOT NULL UNIQUE REFERENCES photos(id) ON DELETE CASCADE,
-  camera_metadata TEXT NOT NULL DEFAULT '{}',
-  private_metadata TEXT NOT NULL DEFAULT '{}',
-  creation_time_raw TEXT,
-  update_time_raw TEXT,
-  publish_mode TEXT,
-  has_binary_exif INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
+    def _int(name: str, fallback: int) -> int:
+        raw = os.environ.get(name, "").strip()
+        try:
+            return int(raw) if raw else fallback
+        except ValueError:
+            return fallback
 
-CREATE TABLE IF NOT EXISTS date_overrides (
-  id TEXT PRIMARY KEY,
-  photo_id TEXT REFERENCES photos(id) ON DELETE CASCADE,
-  instagram_media_id TEXT NOT NULL UNIQUE,
-  original_day_number INTEGER,
-  original_capture_date TEXT,
-  corrected_day_number INTEGER,
-  corrected_capture_date TEXT,
-  corrected_caption TEXT,
-  reason TEXT NOT NULL DEFAULT '',
-  resolved_by TEXT NOT NULL DEFAULT 'owner',
-  active INTEGER NOT NULL DEFAULT 1,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS chronology_warnings (
-  id TEXT PRIMARY KEY,
-  import_id TEXT REFERENCES imports(id) ON DELETE CASCADE,
-  photo_id TEXT REFERENCES photos(id) ON DELETE CASCADE,
-  warning_type TEXT NOT NULL,
-  severity TEXT NOT NULL,
-  message TEXT NOT NULL,
-  day_number INTEGER,
-  caption_date TEXT,
-  expected_date TEXT,
-  suggested_day_number INTEGER,
-  resolved INTEGER NOT NULL DEFAULT 0,
-  resolved_at TEXT,
-  resolved_by TEXT,
-  created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS processing_jobs (
-  id TEXT PRIMARY KEY,
-  job_type TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending',
-  payload TEXT NOT NULL DEFAULT '{}',
-  attempts INTEGER NOT NULL DEFAULT 0,
-  max_attempts INTEGER NOT NULL DEFAULT 3,
-  last_error TEXT,
-  locked_by TEXT,
-  locked_at TEXT,
-  started_at TEXT,
-  completed_at TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS project_settings (
-  id TEXT PRIMARY KEY,
-  project_start_date TEXT NOT NULL DEFAULT '2026-01-01',
-  timezone TEXT NOT NULL DEFAULT 'Asia/Dhaka',
-  current_edition INTEGER NOT NULL DEFAULT 2026,
-  polling_interval_seconds INTEGER NOT NULL DEFAULT 21600,
-  gdrive_folder_id TEXT,
-  storage_config TEXT NOT NULL DEFAULT '{}',
-  publication_defaults TEXT NOT NULL DEFAULT '{"auto_publish_verified": true}',
-  notification_config TEXT NOT NULL DEFAULT '{}',
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS audit_logs (
-  id TEXT PRIMARY KEY,
-  actor TEXT NOT NULL,
-  action TEXT NOT NULL,
-  entity_type TEXT NOT NULL,
-  entity_id TEXT NOT NULL,
-  before_state TEXT,
-  after_state TEXT,
-  metadata TEXT NOT NULL DEFAULT '{}',
-  created_at TEXT NOT NULL
-);
-"""
+    start = os.environ.get("PROJECT_START_DATE", "").strip() or "2026-01-01"
+    try:
+        date.fromisoformat(start)
+    except ValueError:
+        start = "2026-01-01"
+    folder = os.environ.get("GDRIVE_FOLDER_ID", "").strip()
+    if folder.startswith("YOUR_") or folder.startswith("CHANGE_ME"):
+        folder = ""
+    return {
+        "project_start_date": start,
+        "timezone": os.environ.get("PROJECT_TIMEZONE", "").strip() or "Asia/Dhaka",
+        "current_edition": _int("CURRENT_EDITION", int(start[:4])),
+        "polling_interval_seconds": _int("GDRIVE_POLL_INTERVAL_SECONDS", 21600),
+        "gdrive_folder_id": folder or None,
+    }
 
 
 class SQLiteArchiveRepository:
@@ -184,7 +67,7 @@ class SQLiteArchiveRepository:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
-            conn.executescript(_SQLITE_SCHEMA)
+            conn.executescript(load_sqlite_schema())
             self._ensure_default_settings(conn)
 
     def _connect(self) -> sqlite3.Connection:
@@ -209,13 +92,23 @@ class SQLiteArchiveRepository:
     def _ensure_default_settings(self, conn: sqlite3.Connection) -> None:
         existing = conn.execute("SELECT id FROM project_settings LIMIT 1").fetchone()
         if not existing:
+            d = default_settings_from_env()
             conn.execute(
                 """
                 INSERT INTO project_settings (
-                  id, project_start_date, timezone, current_edition, polling_interval_seconds, updated_at
-                ) VALUES (?, '2026-01-01', 'Asia/Dhaka', 2026, 21600, ?)
+                  id, project_start_date, timezone, current_edition, polling_interval_seconds,
+                  gdrive_folder_id, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (_new_uuid(), _utc_now_iso()),
+                (
+                    _new_uuid(),
+                    d["project_start_date"],
+                    d["timezone"],
+                    d["current_edition"],
+                    d["polling_interval_seconds"],
+                    d["gdrive_folder_id"],
+                    _utc_now_iso(),
+                ),
             )
 
     def get_settings(self) -> dict[str, Any]:
@@ -249,7 +142,7 @@ class SQLiteArchiveRepository:
                 if k not in allowed:
                     continue
                 sets.append(f"{k} = ?")
-                vals.append(json.dumps(v) if isinstance(v, dict) else v)
+                vals.append(json.dumps(v) if isinstance(v, (dict, list)) else v)
             if sets:
                 sets.append("updated_at = ?")
                 vals.append(_utc_now_iso())
@@ -464,7 +357,7 @@ class SQLiteArchiveRepository:
                     asset.get("height"),
                     asset["byte_size"],
                     asset["sha256"],
-                    1 if asset.get("is_public") else 0,
+                    bool(asset.get("is_public")),
                     json.dumps(asset.get("metadata") or {}),
                     existing["id"],
                 ),
@@ -490,7 +383,7 @@ class SQLiteArchiveRepository:
                 asset.get("height"),
                 asset["byte_size"],
                 asset["sha256"],
-                1 if asset.get("is_public") else 0,
+                bool(asset.get("is_public")),
                 json.dumps(asset.get("metadata") or {}),
                 now,
             ),
@@ -524,7 +417,7 @@ class SQLiteArchiveRepository:
                     creation_time_raw,
                     update_time_raw,
                     publish_mode,
-                    1 if has_binary_exif else 0,
+                    bool(has_binary_exif),
                     now,
                     existing["id"],
                 ),
@@ -547,7 +440,7 @@ class SQLiteArchiveRepository:
                 creation_time_raw,
                 update_time_raw,
                 publish_mode,
-                1 if has_binary_exif else 0,
+                bool(has_binary_exif),
                 now,
                 now,
             ),
@@ -619,9 +512,45 @@ class SQLiteArchiveRepository:
                 out.append(d)
             return out
 
+    def list_assets(self, asset_kinds: list[str] | None = None) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if asset_kinds:
+                marks = ", ".join("?" for _ in asset_kinds)
+                rows = conn.execute(
+                    f"SELECT * FROM photo_assets WHERE asset_kind IN ({marks})", tuple(asset_kinds)
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM photo_assets").fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["metadata"] = json.loads(d["metadata"]) if d.get("metadata") else {}
+                out.append(d)
+            return out
+
+    def get_asset(self, bucket: str, storage_key: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM photo_assets WHERE bucket = ? AND storage_key = ?", (bucket, storage_key)
+            ).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["metadata"] = json.loads(d["metadata"]) if d.get("metadata") else {}
+            return d
+
+    def delete_asset(self, asset_id: str) -> None:
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM photo_assets WHERE id = ?", (asset_id,))
+
+    def record_asset(self, asset: dict[str, Any]) -> str:
+        """Upsert one asset row in its own short transaction."""
+        with self.transaction() as conn:
+            return self.upsert_asset_in_tx(conn, asset)
+
     def list_overrides(self) -> dict[str, dict[str, Any]]:
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM date_overrides WHERE active = 1").fetchall()
+            rows = conn.execute("SELECT * FROM date_overrides WHERE active = TRUE").fetchall()
             return {r["instagram_media_id"]: dict(r) for r in rows}
 
     def upsert_override(
@@ -654,7 +583,7 @@ class SQLiteArchiveRepository:
                     SET photo_id = COALESCE(?, photo_id),
                         corrected_day_number = ?, corrected_capture_date = ?,
                         corrected_caption = ?, reason = ?, resolved_by = ?,
-                        active = 1, updated_at = ?
+                        active = TRUE, updated_at = ?
                     WHERE instagram_media_id = ?
                     """,
                     (
@@ -678,7 +607,7 @@ class SQLiteArchiveRepository:
                       id, photo_id, instagram_media_id, original_day_number, original_capture_date,
                       corrected_day_number, corrected_capture_date, corrected_caption,
                       reason, resolved_by, active, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE, ?, ?)
                     """,
                     (
                         ov_id,
@@ -721,7 +650,7 @@ class SQLiteArchiveRepository:
         import_id: str | None,
         warnings: list[dict[str, Any]],
     ) -> None:
-        conn.execute("UPDATE chronology_warnings SET resolved = 1, resolved_at = ?, resolved_by = 'system_recalc' WHERE resolved = 0", (_utc_now_iso(),))
+        conn.execute("UPDATE chronology_warnings SET resolved = TRUE, resolved_at = ?, resolved_by = 'system_recalc' WHERE resolved = FALSE", (_utc_now_iso(),))
         now = _utc_now_iso()
         for w in warnings:
             conn.execute(
@@ -730,7 +659,7 @@ class SQLiteArchiveRepository:
                   id, import_id, photo_id, warning_type, severity, message,
                   day_number, caption_date, expected_date, suggested_day_number,
                   resolved, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, ?)
                 """,
                 (
                     _new_uuid(),
@@ -751,7 +680,7 @@ class SQLiteArchiveRepository:
         with self._connect() as conn:
             sql = "SELECT * FROM chronology_warnings"
             if unresolved_only:
-                sql += " WHERE resolved = 0"
+                sql += " WHERE resolved = FALSE"
             sql += " ORDER BY created_at DESC"
             return [dict(r) for r in conn.execute(sql).fetchall()]
 
@@ -869,111 +798,146 @@ class SQLiteArchiveRepository:
         with self.transaction() as conn:
             self._insert_audit(conn, actor, action, entity_type, entity_id, before_state, after_state, metadata)
 
+    ARCHIVE_TABLES = (
+        "project_settings",
+        "imports",
+        "photos",
+        "photo_metadata",
+        "photo_assets",
+        "date_overrides",
+        "chronology_warnings",
+        "processing_jobs",
+        "audit_logs",
+    )
+
+    def export_tables(self) -> dict[str, list[dict[str, Any]]]:
+        """Every archive table as plain rows (used for cloud-mode backups)."""
+        with self._connect() as conn:
+            return {t: [dict(r) for r in conn.execute(f"SELECT * FROM {t}").fetchall()] for t in self.ARCHIVE_TABLES}
+
     def list_audit_logs(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM audit_logs ORDER BY created_at DESC").fetchall()
             return [dict(r) for r in rows]
 
 
-class PostgresArchiveRepository:
-    """PostgreSQL / Supabase repository using psycopg v3 transactions and SKIP LOCKED."""
+# ---------------------------------------------------------------------------
+# PostgreSQL / Supabase
+# ---------------------------------------------------------------------------
 
-    def __init__(self, dsn: str) -> None:
+
+def _translate_placeholders(sql: str) -> str:
+    """Turn the repository's SQLite-style `?` placeholders into psycopg `%s`.
+
+    Literal `%` characters are doubled so psycopg does not read them as placeholders.
+    The repository never uses `?` inside string literals.
+    """
+    return sql.replace("%", "%%").replace("?", "%s")
+
+
+def _normalize_value(value: Any) -> Any:
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, (dict, list)):
+        # SQLite stores JSON as text, and the repository json.loads() it on read.
+        return json.dumps(value)
+    return value
+
+
+def _normalize_row(row: dict[str, Any]) -> dict[str, Any]:
+    return {k: _normalize_value(v) for k, v in row.items()}
+
+
+class _PgResult:
+    def __init__(self, cursor: Any) -> None:
+        self._cursor = cursor
+
+    def fetchone(self) -> dict[str, Any] | None:
+        row = self._cursor.fetchone()
+        return _normalize_row(row) if row is not None else None
+
+    def fetchall(self) -> list[dict[str, Any]]:
+        return [_normalize_row(r) for r in self._cursor.fetchall()]
+
+
+class _PgConnection:
+    """Minimal sqlite3.Connection look-alike over a psycopg connection.
+
+    Rows come back as plain dicts with UUIDs, dates and timestamps as ISO strings and
+    jsonb as JSON text, which is exactly what the SQLite code paths expect.
+    """
+
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+
+    def execute(self, sql: str, params: Any = ()) -> _PgResult:
+        cur = self._conn.execute(_translate_placeholders(sql), tuple(params or ()))
+        return _PgResult(cur)
+
+
+class PostgresArchiveRepository(SQLiteArchiveRepository):
+    """PostgreSQL / Supabase repository: the production source of truth.
+
+    It reuses every SQLite repository method through a small connection adapter, so
+    the engine has one code path for both backends. The schema comes from
+    database/migrations (apply with `cli.py db-migrate`); this class never creates tables.
+    """
+
+    def __init__(self, dsn: str, data_dir: str | Path | None = None) -> None:
         self.dsn = dsn
+        self.data_dir = Path(data_dir) if data_dir else Path.cwd() / "data"
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        # Kept for code that derives the data folder from the repository (worker, backups).
+        self.db_path = self.data_dir / "archive.db"
+        self._raw_conn: Any = None
+        with self.transaction() as conn:
+            self._ensure_default_settings(conn)
 
-    @contextmanager
-    def transaction(self) -> Iterator[Any]:
+    def _raw(self) -> Any:
         import psycopg
         from psycopg.rows import dict_row
 
-        with psycopg.connect(self.dsn, row_factory=dict_row) as conn:
-            with conn.transaction():
-                yield conn
-
-    def get_settings(self) -> dict[str, Any]:
-        with self.transaction() as conn:
-            row = conn.execute("SELECT * FROM public.project_settings LIMIT 1").fetchone()
-            if not row:
-                conn.execute(
-                    "INSERT INTO public.project_settings (project_start_date, timezone, current_edition) VALUES ('2026-01-01', 'Asia/Dhaka', 2026)"
-                )
-                row = conn.execute("SELECT * FROM public.project_settings LIMIT 1").fetchone()
-            assert row is not None
-            d = dict(row)
-            d["project_start_date"] = str(d["project_start_date"])[:10]
-            return d
-
-    def get_completed_import_by_checksum(self, checksum: str) -> dict[str, Any] | None:
-        with self.transaction() as conn:
-            row = conn.execute(
-                """
-                SELECT * FROM public.imports
-                WHERE source_checksum = %s AND import_status IN ('completed', 'completed_with_warnings')
-                ORDER BY started_at DESC LIMIT 1
-                """,
-                (checksum,),
-            ).fetchone()
-            return dict(row) if row else None
-
-    def create_import(
-        self,
-        source_name: str,
-        source_type: str,
-        source_checksum: str,
-        source_drive_id: str | None = None,
-    ) -> str:
-        with self.transaction() as conn:
-            row = conn.execute(
-                """
-                INSERT INTO public.imports (source_name, source_type, source_drive_id, source_checksum, import_status)
-                VALUES (%s, %s, %s, %s, 'running')
-                RETURNING id
-                """,
-                (source_name, source_type, source_drive_id, source_checksum),
-            ).fetchone()
-            assert row is not None
-            return str(row["id"])
-
-    def mark_import_failed(self, import_id: str, error_details: str) -> None:
-        with self.transaction() as conn:
-            conn.execute(
-                "UPDATE public.imports SET import_status = 'failed', completed_at = now(), error_details = %s WHERE id = %s",
-                (error_details, import_id),
+        if self._raw_conn is None or self._raw_conn.closed or self._raw_conn.broken:
+            self._raw_conn = psycopg.connect(
+                self.dsn,
+                row_factory=dict_row,
+                autocommit=True,
+                options="-c timezone=UTC",
+                prepare_threshold=None,  # safe behind Supabase's transaction pooler
             )
+        return self._raw_conn
 
-    def list_photos(self) -> list[dict[str, Any]]:
-        with self.transaction() as conn:
-            rows = conn.execute(
-                "SELECT * FROM public.photos ORDER BY COALESCE(day_number, 999999) ASC, capture_date ASC"
-            ).fetchall()
-            return [dict(r) for r in rows]
+    def close(self) -> None:
+        if self._raw_conn is not None and not self._raw_conn.closed:
+            self._raw_conn.close()
+        self._raw_conn = None
 
-    def list_overrides(self) -> dict[str, dict[str, Any]]:
-        with self.transaction() as conn:
-            rows = conn.execute("SELECT * FROM public.date_overrides WHERE active = true").fetchall()
-            return {str(r["instagram_media_id"]): dict(r) for r in rows}
+    @contextmanager
+    def transaction(self) -> Iterator[Any]:  # type: ignore[override]
+        raw = self._raw()
+        # Nested use (a read helper called inside a write transaction) becomes a savepoint.
+        with raw.transaction():
+            yield _PgConnection(raw)
 
-    def enqueue_job(self, job_type: str, payload: dict[str, Any], max_attempts: int = 3) -> str:
-        with self.transaction() as conn:
-            row = conn.execute(
-                "INSERT INTO public.processing_jobs (job_type, status, payload, max_attempts) VALUES (%s, 'pending', %s, %s) RETURNING id",
-                (job_type, json.dumps(payload), max_attempts),
-            ).fetchone()
-            assert row is not None
-            return str(row["id"])
+    def _connect(self) -> Any:  # type: ignore[override]
+        return self.transaction()
 
     def claim_next_job(self, worker_id: str) -> dict[str, Any] | None:
+        now = _utc_now_iso()
         with self.transaction() as conn:
             row = conn.execute(
                 """
-                UPDATE public.processing_jobs
-                SET status = 'processing',
-                    locked_by = %s,
-                    locked_at = now(),
-                    started_at = COALESCE(started_at, now()),
-                    attempts = attempts + 1
+                UPDATE processing_jobs
+                SET status = 'processing', locked_by = ?, locked_at = ?,
+                    started_at = COALESCE(started_at, ?), attempts = attempts + 1, updated_at = ?
                 WHERE id = (
-                  SELECT id FROM public.processing_jobs
+                  SELECT id FROM processing_jobs
                   WHERE status = 'pending' AND attempts < max_attempts
                   ORDER BY created_at ASC
                   LIMIT 1
@@ -981,22 +945,29 @@ class PostgresArchiveRepository:
                 )
                 RETURNING *
                 """,
-                (worker_id,),
+                (worker_id, now, now, now),
             ).fetchone()
-            return dict(row) if row else None
+            if not row:
+                return None
+            row["payload"] = json.loads(row["payload"]) if row.get("payload") else {}
+            return row
 
-    def complete_job(self, job_id: str) -> None:
-        with self.transaction() as conn:
-            conn.execute(
-                "UPDATE public.processing_jobs SET status = 'completed', completed_at = now() WHERE id = %s",
-                (job_id,),
-            )
 
-    def fail_job(self, job_id: str, error_message: str) -> None:
-        with self.transaction() as conn:
-            row = conn.execute("SELECT attempts, max_attempts FROM public.processing_jobs WHERE id = %s", (job_id,)).fetchone()
-            next_status = "pending" if (row and row["attempts"] < row["max_attempts"]) else "failed"
-            conn.execute(
-                "UPDATE public.processing_jobs SET status = %s, last_error = %s, locked_by = NULL, locked_at = NULL WHERE id = %s",
-                (next_status, error_message, job_id),
-            )
+def archive_backend() -> str:
+    """`local` (SQLite + local folders, the default) or `cloud` (Postgres + R2/Supabase)."""
+    value = os.environ.get("ARCHIVE_BACKEND", "local").strip().lower()
+    if value not in ("local", "cloud"):
+        raise RuntimeError(f"ARCHIVE_BACKEND must be 'local' or 'cloud', got {value!r}")
+    return value
+
+
+def build_repository(data_dir: str | Path, backend: str | None = None) -> SQLiteArchiveRepository:
+    """Open the archive database for the configured backend."""
+    backend = backend or archive_backend()
+    data_dir = Path(data_dir)
+    if backend == "cloud":
+        dsn = os.environ.get("DATABASE_URL", "").strip()
+        if not dsn:
+            raise RuntimeError("ARCHIVE_BACKEND=cloud needs DATABASE_URL")
+        return PostgresArchiveRepository(dsn, data_dir=data_dir)
+    return SQLiteArchiveRepository(data_dir / "archive.db")

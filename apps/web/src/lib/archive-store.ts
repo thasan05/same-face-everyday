@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { getPgPool } from "@/lib/pg-pool";
+import { makePublicVariants } from "@/lib/image-sanitize";
+import { isServerlessRuntime } from "@/lib/runtime";
 import type {
   ArchivePhotoPublic,
   ArchiveStatsSummary,
@@ -77,7 +79,24 @@ export interface AdminOverviewPayload {
     createdAt: string;
   }>;
   photos: AdminPhotoRecord[];
+  capabilities: {
+    /** True on Vercel: imports and engine jobs are queued for the archive engine on your computer. */
+    serverless: boolean;
+    /** "cloud" when DATABASE_URL is set (Postgres is the source of truth), else "local". */
+    backend: "cloud" | "local";
+  };
 }
+
+function overviewCapabilities(): AdminOverviewPayload["capabilities"] {
+  return { serverless: isServerlessRuntime(), backend: process.env.DATABASE_URL ? "cloud" : "local" };
+}
+
+/** Admin-only preview of a photo's private original (used when no public copy exists). */
+export function adminOriginalUrl(mediaId: string): string {
+  return `/api/admin/original/${encodeURIComponent(mediaId)}`;
+}
+
+const PUBLIC_PHOTO_KINDS = ["display", "thumbnail", "aligned"] as const;
 
 export function resolveDataDir(): string {
   if (process.env.ARCHIVE_DATA_DIR) {
@@ -145,11 +164,54 @@ function mapAssetUrls(
   };
 }
 
-export async function listPublicPhotos(filters?: {
+type PublicPhotoQuery = {
   year?: number | null;
   month?: number | null;
   search?: string | null;
-}): Promise<ArchivePhotoPublic[]> {
+  dayNumber?: number | null;
+};
+
+type AssetRow = {
+  photo_id: string;
+  asset_kind: string;
+  bucket: string;
+  storage_key: string;
+  width: number | null;
+  height: number | null;
+};
+
+function groupAssets(rows: AssetRow[]): Map<string, AssetRow[]> {
+  const byPhoto = new Map<string, AssetRow[]>();
+  for (const a of rows) {
+    const pid = String(a.photo_id);
+    const list = byPhoto.get(pid) ?? [];
+    list.push(a);
+    byPhoto.set(pid, list);
+  }
+  return byPhoto;
+}
+
+function toPublicPhoto(r: Record<string, unknown>, assets: AssetRow[], cameraMetadata: Record<string, string>): ArchivePhotoPublic {
+  const urls = mapAssetUrls(assets);
+  return {
+    id: String(r.id),
+    instagramMediaId: String(r.instagram_media_id),
+    dayNumber: Number(r.day_number),
+    captureDate: String(r.capture_date || ""),
+    caption: String(r.display_caption || r.original_caption || ""),
+    extraText: r.parsed_extra_text ? String(r.parsed_extra_text) : null,
+    verificationStatus: r.verification_status as ArchivePhotoPublic["verificationStatus"],
+    publicationStatus: r.publication_status as ArchivePhotoPublic["publicationStatus"],
+    cameraMetadata,
+    ...urls,
+  };
+}
+
+/**
+ * Published, verified photos matching the filters, with only the display/thumbnail/aligned
+ * asset rows of those photos (not every asset in the archive).
+ */
+async function queryPublicPhotos(q: PublicPhotoQuery): Promise<ArchivePhotoPublic[]> {
   const pool = getPgPool();
   if (pool) {
     const clauses = [
@@ -158,16 +220,20 @@ export async function listPublicPhotos(filters?: {
       "p.day_number IS NOT NULL",
     ];
     const params: Array<string | number> = [];
-    if (filters?.year) {
-      params.push(String(filters.year));
+    if (q.dayNumber) {
+      params.push(q.dayNumber);
+      clauses.push(`p.day_number = $${params.length}`);
+    }
+    if (q.year) {
+      params.push(String(q.year));
       clauses.push(`to_char(p.capture_date, 'YYYY') = $${params.length}`);
     }
-    if (filters?.month) {
-      params.push(String(filters.month).padStart(2, "0"));
+    if (q.month) {
+      params.push(String(q.month).padStart(2, "0"));
       clauses.push(`to_char(p.capture_date, 'MM') = $${params.length}`);
     }
-    if (filters?.search?.trim()) {
-      params.push(`%${filters.search.trim()}%`);
+    if (q.search?.trim()) {
+      params.push(`%${q.search.trim()}%`);
       const idx = params.length;
       clauses.push(
         `(p.original_caption ILIKE $${idx} OR CAST(p.day_number AS TEXT) ILIKE $${idx} OR to_char(p.capture_date, 'YYYY-MM-DD') ILIKE $${idx})`
@@ -188,35 +254,19 @@ export async function listPublicPhotos(filters?: {
       `,
       params
     );
+    if (rows.length === 0) return [];
     const { rows: assetRows } = await pool.query(
       `
       SELECT photo_id, asset_kind, bucket, storage_key, width, height
       FROM public.photo_assets
-      WHERE is_public = true AND photo_id IS NOT NULL
-      `
+      WHERE is_public = true AND asset_kind = ANY($2::text[]) AND photo_id = ANY($1::uuid[])
+      `,
+      [rows.map((r) => String(r.id)), [...PUBLIC_PHOTO_KINDS]]
     );
-    const assetsByPhoto = new Map<string, typeof assetRows>();
-    for (const a of assetRows) {
-      const list = assetsByPhoto.get(String(a.photo_id)) ?? [];
-      list.push(a);
-      assetsByPhoto.set(String(a.photo_id), list);
-    }
-    return rows.map((r) => {
-      const id = String(r.id);
-      const urls = mapAssetUrls(assetsByPhoto.get(id) ?? []);
-      return {
-        id,
-        instagramMediaId: String(r.instagram_media_id),
-        dayNumber: Number(r.day_number),
-        captureDate: String(r.capture_date || ""),
-        caption: String(r.display_caption || r.original_caption || ""),
-        extraText: r.parsed_extra_text ? String(r.parsed_extra_text) : null,
-        verificationStatus: r.verification_status as ArchivePhotoPublic["verificationStatus"],
-        publicationStatus: r.publication_status as ArchivePhotoPublic["publicationStatus"],
-        cameraMetadata: (r.camera_metadata || {}) as Record<string, string>,
-        ...urls,
-      };
-    });
+    const assetsByPhoto = groupAssets(assetRows as AssetRow[]);
+    return rows.map((r) =>
+      toPublicPhoto(r, assetsByPhoto.get(String(r.id)) ?? [], (r.camera_metadata || {}) as Record<string, string>)
+    );
   }
 
   const db = getSqliteDb();
@@ -228,19 +278,22 @@ export async function listPublicPhotos(filters?: {
       "p.day_number IS NOT NULL",
     ];
     const params: Array<string | number> = [];
-
-    if (filters?.year) {
+    if (q.dayNumber) {
+      clauses.push("p.day_number = ?");
+      params.push(q.dayNumber);
+    }
+    if (q.year) {
       clauses.push("substr(p.capture_date, 1, 4) = ?");
-      params.push(String(filters.year));
+      params.push(String(q.year));
     }
-    if (filters?.month) {
+    if (q.month) {
       clauses.push("substr(p.capture_date, 6, 2) = ?");
-      params.push(String(filters.month).padStart(2, "0"));
+      params.push(String(q.month).padStart(2, "0"));
     }
-    if (filters?.search?.trim()) {
-      const q = `%${filters.search.trim()}%`;
+    if (q.search?.trim()) {
+      const like = `%${q.search.trim()}%`;
       clauses.push("(p.original_caption LIKE ? OR CAST(p.day_number AS TEXT) LIKE ? OR p.capture_date LIKE ?)");
-      params.push(q, q, q);
+      params.push(like, like, like);
     }
 
     const rows = db
@@ -259,61 +312,82 @@ export async function listPublicPhotos(filters?: {
     `
       )
       .all(...params) as Array<Record<string, unknown>>;
+    if (rows.length === 0) return [];
 
-    const assetRows = db
-      .prepare(
-        `
-      SELECT photo_id, asset_kind, bucket, storage_key, width, height
-      FROM photo_assets
-      WHERE is_public = 1 AND photo_id IS NOT NULL
-    `
-      )
-      .all() as Array<{
-      photo_id: string;
-      asset_kind: string;
-      bucket: string;
-      storage_key: string;
-      width: number | null;
-      height: number | null;
-    }>;
-
-    const assetsByPhoto = new Map<string, typeof assetRows>();
-    for (const a of assetRows) {
-      const list = assetsByPhoto.get(a.photo_id) ?? [];
-      list.push(a);
-      assetsByPhoto.set(a.photo_id, list);
+    const ids = rows.map((r) => String(r.id));
+    const assetRows: AssetRow[] = [];
+    // Chunk to stay well under SQLite's bound-parameter limit as the archive grows.
+    for (let i = 0; i < ids.length; i += 500) {
+      const chunk = ids.slice(i, i + 500);
+      const found = db
+        .prepare(
+          `
+        SELECT photo_id, asset_kind, bucket, storage_key, width, height
+        FROM photo_assets
+        WHERE is_public = 1 AND asset_kind IN ('display', 'thumbnail', 'aligned')
+          AND photo_id IN (${chunk.map(() => "?").join(", ")})
+      `
+        )
+        .all(...chunk) as AssetRow[];
+      assetRows.push(...found);
     }
+    const assetsByPhoto = groupAssets(assetRows);
+    return rows.map((r) =>
+      toPublicPhoto(
+        r,
+        assetsByPhoto.get(String(r.id)) ?? [],
+        JSON.parse(String(r.camera_metadata || "{}")) as Record<string, string>
+      )
+    );
+  } finally {
+    db.close();
+  }
+}
 
-    return rows.map((r) => {
-      const id = String(r.id);
-      const urls = mapAssetUrls(assetsByPhoto.get(id) ?? []);
-      return {
-        id,
-        instagramMediaId: String(r.instagram_media_id),
-        dayNumber: Number(r.day_number),
-        captureDate: String(r.capture_date || ""),
-        caption: String(r.display_caption || r.original_caption || ""),
-        extraText: r.parsed_extra_text ? String(r.parsed_extra_text) : null,
-        verificationStatus: r.verification_status as ArchivePhotoPublic["verificationStatus"],
-        publicationStatus: r.publication_status as ArchivePhotoPublic["publicationStatus"],
-        cameraMetadata: JSON.parse(String(r.camera_metadata || "{}")) as Record<string, string>,
-        ...urls,
-      };
-    });
+export async function listPublicPhotos(filters?: {
+  year?: number | null;
+  month?: number | null;
+  search?: string | null;
+}): Promise<ArchivePhotoPublic[]> {
+  return queryPublicPhotos(filters ?? {});
+}
+
+async function neighbourDays(dayNumber: number): Promise<{ previousDay: number | null; nextDay: number | null }> {
+  const visible = "publication_status = 'published' AND verification_status = 'verified' AND day_number IS NOT NULL";
+  const pool = getPgPool();
+  if (pool) {
+    const { rows } = await pool.query(
+      `SELECT
+         (SELECT max(day_number) FROM public.photos WHERE ${visible} AND day_number < $1) AS prev,
+         (SELECT min(day_number) FROM public.photos WHERE ${visible} AND day_number > $1) AS next`,
+      [dayNumber]
+    );
+    const r = rows[0] ?? {};
+    return {
+      previousDay: r.prev !== null && r.prev !== undefined ? Number(r.prev) : null,
+      nextDay: r.next !== null && r.next !== undefined ? Number(r.next) : null,
+    };
+  }
+  const db = getSqliteDb();
+  if (!db) return { previousDay: null, nextDay: null };
+  try {
+    const r = db
+      .prepare(
+        `SELECT
+           (SELECT max(day_number) FROM photos WHERE ${visible} AND day_number < ?) AS prev,
+           (SELECT min(day_number) FROM photos WHERE ${visible} AND day_number > ?) AS next`
+      )
+      .get(dayNumber, dayNumber) as { prev: number | null; next: number | null } | undefined;
+    return { previousDay: r?.prev ?? null, nextDay: r?.next ?? null };
   } finally {
     db.close();
   }
 }
 
 export async function getPublicPhotoByDay(dayNumber: number): Promise<PublicDayDetail | null> {
-  const all = await listPublicPhotos();
-  const idx = all.findIndex((p) => p.dayNumber === dayNumber);
-  if (idx === -1) return null;
-  return {
-    photo: all[idx],
-    previousDay: idx > 0 ? all[idx - 1].dayNumber : null,
-    nextDay: idx < all.length - 1 ? all[idx + 1].dayNumber : null,
-  };
+  const [matches, neighbours] = await Promise.all([queryPublicPhotos({ dayNumber }), neighbourDays(dayNumber)]);
+  if (matches.length === 0) return null;
+  return { photo: matches[0], ...neighbours };
 }
 
 export async function getArchiveStats(): Promise<ArchiveStatsSummary> {
@@ -632,6 +706,7 @@ export async function getAdminOverview(): Promise<AdminOverviewPayload> {
       stats,
       storageUsage,
       backupStatus,
+      capabilities: overviewCapabilities(),
       imports: impRes.rows.map((r) => ({
         id: String(r.id),
         sourceName: String(r.source_name),
@@ -707,8 +782,8 @@ export async function getAdminOverview(): Promise<AdminOverviewPayload> {
           publicationStatus: r.publication_status as AdminPhotoRecord["publicationStatus"],
           sourceFilename: String(r.source_filename),
           sha256: String(r.sha256),
-          displayUrl: urls.displayUrl,
-          thumbnailUrl: urls.thumbnailUrl,
+          displayUrl: urls.displayUrl || adminOriginalUrl(String(r.instagram_media_id)),
+          thumbnailUrl: urls.thumbnailUrl || adminOriginalUrl(String(r.instagram_media_id)),
           alignedUrl: urls.alignedUrl,
           overrideReason: r.override_reason ? String(r.override_reason) : null,
         };
@@ -723,6 +798,7 @@ export async function getAdminOverview(): Promise<AdminOverviewPayload> {
       stats,
       storageUsage,
       backupStatus,
+      capabilities: overviewCapabilities(),
       imports: [],
       warnings: [],
       jobs: [],
@@ -861,8 +937,8 @@ export async function getAdminOverview(): Promise<AdminOverviewPayload> {
         publicationStatus: r.publication_status as AdminPhotoRecord["publicationStatus"],
         sourceFilename: String(r.source_filename),
         sha256: String(r.sha256),
-        displayUrl: urls.displayUrl,
-        thumbnailUrl: urls.thumbnailUrl,
+        displayUrl: urls.displayUrl || adminOriginalUrl(String(r.instagram_media_id)),
+        thumbnailUrl: urls.thumbnailUrl || adminOriginalUrl(String(r.instagram_media_id)),
         alignedUrl: urls.alignedUrl,
         overrideReason: r.override_reason ? String(r.override_reason) : null,
       };
@@ -872,6 +948,7 @@ export async function getAdminOverview(): Promise<AdminOverviewPayload> {
       stats,
       storageUsage,
       backupStatus,
+      capabilities: overviewCapabilities(),
       imports,
       warnings,
       jobs,
@@ -920,7 +997,10 @@ export async function applyAdminPhotoUpdate(
       const nextDay = updates.dayNumber !== undefined ? updates.dayNumber : existing.day_number;
       const nextDate = updates.captureDate !== undefined ? updates.captureDate : existing.capture_date;
       const nextPub = updates.publicationStatus ?? existing.publication_status;
-      const nextVer = updates.verificationStatus ?? "verified";
+      const touchesChronology =
+        updates.dayNumber !== undefined || updates.captureDate !== undefined || updates.correctedCaption !== undefined;
+      // Only an override (or an explicit choice) changes verification; a publish/hide click keeps it.
+      const nextVer = updates.verificationStatus ?? (touchesChronology ? "verified" : existing.verification_status);
       await client.query(
         `UPDATE public.photos SET day_number = $1, capture_date = $2, verification_status = $3, publication_status = $4 WHERE instagram_media_id = $5`,
         [nextDay, nextDate, nextVer, nextPub, mediaId]
@@ -969,7 +1049,10 @@ export async function applyAdminPhotoUpdate(
     const nextDay = updates.dayNumber !== undefined ? updates.dayNumber : (existing.day_number as number | null);
     const nextDate = updates.captureDate !== undefined ? updates.captureDate : (existing.capture_date as string | null);
     const nextPub = updates.publicationStatus ?? (existing.publication_status as string);
-    const nextVer = updates.verificationStatus ?? "verified";
+    const touchesChronology =
+      updates.dayNumber !== undefined || updates.captureDate !== undefined || updates.correctedCaption !== undefined;
+    // Only an override (or an explicit choice) changes verification; a publish/hide click keeps it.
+    const nextVer = updates.verificationStatus ?? (touchesChronology ? "verified" : (existing.verification_status as string));
 
     db.exec("BEGIN IMMEDIATE;");
     db.prepare(
@@ -1160,18 +1243,30 @@ export async function updateAdminSettings(
   }
 }
 
+function supabaseStorageConfig(): { url: string; key: string } | null {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL?.replace(/\/+$/, "");
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!url || !key || url.includes("YOUR_PROJECT_REF") || key.startsWith("CHANGE_ME")) return null;
+  return { url, key };
+}
+
+function r2Configured(): boolean {
+  const ep = process.env.R2_ENDPOINT_URL ?? "";
+  const key = process.env.R2_ACCESS_KEY_ID ?? "";
+  return Boolean(ep && key && !ep.includes("YOUR_ACCOUNT_ID") && !key.startsWith("CHANGE_ME"));
+}
+
 async function uploadSupabaseObject(bucket: string, storageKey: string, body: Buffer, contentType: string) {
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL?.replace(/\/+$/, "");
-  const serviceRole = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!supabaseUrl || !serviceRole) {
+  const cfg = supabaseStorageConfig();
+  if (!cfg) {
     throw new Error("Supabase Storage credentials are not configured for serverless manual upload");
   }
   const cleanKey = storageKey.replace(/^\/+/, "");
-  const res = await fetch(`${supabaseUrl}/storage/v1/object/${bucket}/${cleanKey}`, {
+  const res = await fetch(`${cfg.url}/storage/v1/object/${bucket}/${cleanKey}`, {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${serviceRole}`,
-      apikey: serviceRole,
+      Authorization: `Bearer ${cfg.key}`,
+      apikey: cfg.key,
       "Content-Type": contentType,
       "x-upsert": "true",
     },
@@ -1180,6 +1275,177 @@ async function uploadSupabaseObject(bucket: string, storageKey: string, body: Bu
   if (!res.ok) {
     const errText = await res.text();
     throw new Error(`Supabase Storage upload failed for ${bucket}/${cleanKey}: ${res.status} ${errText}`);
+  }
+}
+
+async function deleteSupabaseObjects(bucket: string, keys: string[]): Promise<boolean> {
+  const cfg = supabaseStorageConfig();
+  if (!cfg || keys.length === 0) return false;
+  const res = await fetch(`${cfg.url}/storage/v1/object/${bucket}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${cfg.key}`, apikey: cfg.key, "Content-Type": "application/json" },
+    body: JSON.stringify({ prefixes: keys }),
+  });
+  return res.ok;
+}
+
+/** Private original for the admin preview route (never exposed publicly). */
+export async function readOriginalForAdmin(mediaId: string): Promise<{ bytes: Buffer; contentType: string } | null> {
+  const pool = getPgPool();
+  let key: string | null = null;
+  if (pool) {
+    const { rows } = await pool.query(
+      `SELECT a.storage_key FROM public.photo_assets a JOIN public.photos p ON p.id = a.photo_id
+       WHERE p.instagram_media_id = $1 AND a.asset_kind = 'original' LIMIT 1`,
+      [mediaId]
+    );
+    key = rows[0] ? String(rows[0].storage_key) : null;
+  } else {
+    const db = getSqliteDb();
+    if (!db) return null;
+    try {
+      const row = db
+        .prepare(
+          `SELECT a.storage_key FROM photo_assets a JOIN photos p ON p.id = a.photo_id
+           WHERE p.instagram_media_id = ? AND a.asset_kind = 'original' LIMIT 1`
+        )
+        .get(mediaId) as { storage_key: string } | undefined;
+      key = row?.storage_key ?? null;
+    } finally {
+      db.close();
+    }
+  }
+  if (!key || key.includes("..")) return null;
+  const localPath = path.resolve(resolveDataDir(), "buckets", "originals", key);
+  if (localPath.startsWith(path.resolve(resolveDataDir(), "buckets", "originals") + path.sep) && fs.existsSync(localPath)) {
+    return { bytes: fs.readFileSync(localPath), contentType: "image/jpeg" };
+  }
+  const cfg = supabaseStorageConfig();
+  if (cfg) {
+    const res = await fetch(`${cfg.url}/storage/v1/object/authenticated/originals/${key}`, {
+      headers: { Authorization: `Bearer ${cfg.key}`, apikey: cfg.key },
+    });
+    if (res.ok) {
+      return { bytes: Buffer.from(await res.arrayBuffer()), contentType: res.headers.get("content-type") || "image/jpeg" };
+    }
+  }
+  return null;
+}
+
+/**
+ * Remove a photo's display, thumbnail and aligned copies right away (files + asset rows),
+ * so hiding a photo also stops its URL from working. The archive engine's sync job does the same
+ * for any backend this function cannot reach (for example R2).
+ */
+export async function removePublicCopies(mediaId: string): Promise<number> {
+  const pool = getPgPool();
+  if (pool) {
+    const { rows } = await pool.query(
+      `SELECT a.id, a.bucket, a.storage_key FROM public.photo_assets a JOIN public.photos p ON p.id = a.photo_id
+       WHERE p.instagram_media_id = $1 AND a.asset_kind = ANY($2::text[])`,
+      [mediaId, [...PUBLIC_PHOTO_KINDS]]
+    );
+    if (rows.length === 0 || r2Configured()) return 0;
+    const byBucket = new Map<string, Array<{ id: string; key: string }>>();
+    for (const r of rows) {
+      const list = byBucket.get(String(r.bucket)) ?? [];
+      list.push({ id: String(r.id), key: String(r.storage_key) });
+      byBucket.set(String(r.bucket), list);
+    }
+    let removed = 0;
+    for (const [bucket, items] of byBucket) {
+      if (await deleteSupabaseObjects(bucket, items.map((i) => i.key))) {
+        await pool.query("DELETE FROM public.photo_assets WHERE id = ANY($1::uuid[])", [items.map((i) => i.id)]);
+        removed += items.length;
+      }
+    }
+    return removed;
+  }
+
+  const db = getSqliteDb();
+  if (!db) return 0;
+  try {
+    const rows = db
+      .prepare(
+        `SELECT a.id, a.bucket, a.storage_key FROM photo_assets a JOIN photos p ON p.id = a.photo_id
+         WHERE p.instagram_media_id = ? AND a.asset_kind IN ('display', 'thumbnail', 'aligned')`
+      )
+      .all(mediaId) as Array<{ id: string; bucket: string; storage_key: string }>;
+    const bucketsRoot = path.resolve(resolveDataDir(), "buckets");
+    for (const r of rows) {
+      const full = path.resolve(bucketsRoot, r.bucket, r.storage_key);
+      if (full.startsWith(bucketsRoot + path.sep) && fs.existsSync(full)) fs.unlinkSync(full);
+      db.prepare("DELETE FROM photo_assets WHERE id = ?").run(r.id);
+    }
+    return rows.length;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Rebuild a published photo's display and thumbnail copies on the hosted site (sharp,
+ * metadata stripped), so re-publishing a photo shows it again without waiting for the
+ * archive engine on the owner's computer. The aligned copy still comes from the engine.
+ * Only Postgres + Supabase Storage is handled here; other setups return 0.
+ */
+export async function restorePublicCopies(mediaId: string): Promise<number> {
+  const pool = getPgPool();
+  if (!pool || r2Configured() || !supabaseStorageConfig()) return 0;
+  const { rows } = await pool.query(
+    `SELECT p.id, p.publication_status, p.verification_status,
+            ARRAY(SELECT a.asset_kind FROM public.photo_assets a WHERE a.photo_id = p.id) AS kinds
+       FROM public.photos p WHERE p.instagram_media_id = $1`,
+    [mediaId]
+  );
+  const photo = rows[0];
+  if (!photo || photo.publication_status !== "published" || photo.verification_status !== "verified") return 0;
+  const have = new Set<string>((photo.kinds as string[] | null) ?? []);
+  if (have.has("display") && have.has("thumbnail")) return 0;
+  const original = await readOriginalForAdmin(mediaId);
+  if (!original) return 0;
+  const { display, thumbnail } = await makePublicVariants(original.bytes);
+  const shaOf = (b: Buffer) => crypto.createHash("sha256").update(b).digest("hex");
+  const wanted = [
+    { kind: "display", key: `display/${mediaId}.jpg`, v: display },
+    { kind: "thumbnail", key: `thumb/${mediaId}.jpg`, v: thumbnail },
+  ].filter((a) => !have.has(a.kind));
+  for (const a of wanted) {
+    const bytes = Buffer.from(a.v.bytes);
+    await uploadSupabaseObject("public-photos", a.key, bytes, "image/jpeg");
+    await pool.query(
+      `INSERT INTO public.photo_assets (photo_id, asset_kind, bucket, storage_key, mime_type, width, height, byte_size, sha256, is_public)
+       VALUES ($1, $2, 'public-photos', $3, 'image/jpeg', $4, $5, $6, $7, true)
+       ON CONFLICT (bucket, storage_key) DO NOTHING`,
+      [photo.id, a.kind, a.key, a.v.width, a.v.height, bytes.length, shaOf(bytes)]
+    );
+  }
+  return wanted.length;
+}
+
+/** Is this public-photos/processed key a per-photo copy whose photo is not public? */
+export async function isUnpublishedPhotoKey(bucket: string, key: string): Promise<boolean> {
+  const m = /^(?:display|thumb|aligned)\/(.+)\.jpg$/.exec(key);
+  if (!m || (bucket !== "public-photos" && bucket !== "processed")) return false;
+  const mediaId = m[1];
+  const pool = getPgPool();
+  if (pool) {
+    const { rows } = await pool.query(
+      "SELECT publication_status, verification_status FROM public.photos WHERE instagram_media_id = $1",
+      [mediaId]
+    );
+    const r = rows[0];
+    return !r || r.publication_status !== "published" || r.verification_status !== "verified";
+  }
+  const db = getSqliteDb();
+  if (!db) return false;
+  try {
+    const r = db
+      .prepare("SELECT publication_status, verification_status FROM photos WHERE instagram_media_id = ?")
+      .get(mediaId) as { publication_status: string; verification_status: string } | undefined;
+    return !r || r.publication_status !== "published" || r.verification_status !== "verified";
+  } finally {
+    db.close();
   }
 }
 
@@ -1192,13 +1458,25 @@ export async function createManualAdminPhoto(input: {
 }): Promise<{ id: string; instagramMediaId: string }> {
   const mediaId = `manual_${Date.now()}`;
   const sha = crypto.createHash("sha256").update(input.imageBytes).digest("hex");
+  // Public copies are re-encoded without any metadata (GPS, device, EXIF), like imports.
+  const { display, thumbnail } = await makePublicVariants(input.imageBytes);
+  const shaOf = (b: Buffer) => crypto.createHash("sha256").update(b).digest("hex");
+  const assets = [
+    { kind: "original", bucket: "originals", key: `${mediaId}.jpg`, bytes: input.imageBytes, w: null, h: null, pub: false },
+    { kind: "display", bucket: "public-photos", key: `display/${mediaId}.jpg`, bytes: display.bytes, w: display.width, h: display.height, pub: true },
+    { kind: "thumbnail", bucket: "public-photos", key: `thumb/${mediaId}.jpg`, bytes: thumbnail.bytes, w: thumbnail.width, h: thumbnail.height, pub: true },
+  ] as const;
+  const reason = "Manual admin upload: day and date entered by the owner";
+  const actor = input.actor || "owner";
+
   const pool = getPgPool();
   if (pool) {
-    await Promise.all([
-      uploadSupabaseObject("originals", `${mediaId}.jpg`, input.imageBytes, "image/jpeg"),
-      uploadSupabaseObject("public-photos", `display/${mediaId}.jpg`, input.imageBytes, "image/jpeg"),
-      uploadSupabaseObject("public-photos", `thumb/${mediaId}.jpg`, input.imageBytes, "image/jpeg"),
-    ]);
+    if (r2Configured()) {
+      throw new Error(
+        "Manual upload on the hosted site writes to Supabase Storage, but R2 is configured. Add the photo with the archive engine instead."
+      );
+    }
+    await Promise.all(assets.map((a) => uploadSupabaseObject(a.bucket, a.key, Buffer.from(a.bytes), "image/jpeg")));
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
@@ -1214,15 +1492,11 @@ export async function createManualAdminPhoto(input: {
         [mediaId, input.dayNumber, input.captureDate, input.caption, `manual/${mediaId}.jpg`, sha]
       );
       const id = String(rows[0].id);
-      for (const [kind, bucket, key, isPub] of [
-        ["original", "originals", `${mediaId}.jpg`, false],
-        ["display", "public-photos", `display/${mediaId}.jpg`, true],
-        ["thumbnail", "public-photos", `thumb/${mediaId}.jpg`, true],
-      ] as const) {
+      for (const a of assets) {
         await client.query(
-          `INSERT INTO public.photo_assets (photo_id, asset_kind, bucket, storage_key, mime_type, byte_size, sha256, is_public)
-           VALUES ($1, $2, $3, $4, 'image/jpeg', $5, $6, $7)`,
-          [id, kind, bucket, key, input.imageBytes.length, sha, isPub]
+          `INSERT INTO public.photo_assets (photo_id, asset_kind, bucket, storage_key, mime_type, width, height, byte_size, sha256, is_public)
+           VALUES ($1, $2, $3, $4, 'image/jpeg', $5, $6, $7, $8, $9)`,
+          [id, a.kind, a.bucket, a.key, a.w, a.h, a.bytes.length, shaOf(Buffer.from(a.bytes)), a.pub]
         );
       }
       await client.query(
@@ -1230,10 +1504,16 @@ export async function createManualAdminPhoto(input: {
          VALUES ($1, '{"Source type":"MANUAL"}'::jsonb, '{}'::jsonb, false)`,
         [id]
       );
+      // An override keeps the owner's day/date when chronology is recalculated.
+      await client.query(
+        `INSERT INTO public.date_overrides (photo_id, instagram_media_id, corrected_day_number, corrected_capture_date, reason, resolved_by, active)
+         VALUES ($1, $2, $3, $4, $5, $6, true)`,
+        [id, mediaId, input.dayNumber, input.captureDate, reason, actor]
+      );
       await client.query(
         `INSERT INTO public.audit_logs (actor, action, entity_type, entity_id, after_state)
          VALUES ($1, 'manual_photo_add', 'photos', $2, $3)`,
-        [input.actor || "owner", id, JSON.stringify({ mediaId, dayNumber: input.dayNumber, captureDate: input.captureDate })]
+        [actor, id, JSON.stringify({ mediaId, dayNumber: input.dayNumber, captureDate: input.captureDate })]
       );
       await client.query("COMMIT");
       return { id, instagramMediaId: mediaId };
@@ -1253,16 +1533,11 @@ export async function createManualAdminPhoto(input: {
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
 
-  const origDir = path.join(dataDir, "buckets", "originals");
-  const dispDir = path.join(dataDir, "buckets", "public-photos", "display");
-  const thumbDir = path.join(dataDir, "buckets", "public-photos", "thumb");
-  fs.mkdirSync(origDir, { recursive: true });
-  fs.mkdirSync(dispDir, { recursive: true });
-  fs.mkdirSync(thumbDir, { recursive: true });
-
-  fs.writeFileSync(path.join(origDir, `${mediaId}.jpg`), input.imageBytes);
-  fs.writeFileSync(path.join(dispDir, `${mediaId}.jpg`), input.imageBytes);
-  fs.writeFileSync(path.join(thumbDir, `${mediaId}.jpg`), input.imageBytes);
+  for (const a of assets) {
+    const target = path.join(dataDir, "buckets", a.bucket, a.key);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, a.bytes);
+  }
 
   try {
     db.exec("BEGIN IMMEDIATE;");
@@ -1276,30 +1551,19 @@ export async function createManualAdminPhoto(input: {
         created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, NULL, 'manual_admin_upload', ?, 'manual', 1.0, '1.0.0', ?, ?, 'verified', 'published', ?, ?)
     `
-    ).run(
-      id,
-      mediaId,
-      input.dayNumber,
-      input.captureDate,
-      input.captureDate,
-      input.caption,
-      `manual/${mediaId}.jpg`,
-      sha,
-      now,
-      now
-    );
+    ).run(id, mediaId, input.dayNumber, input.captureDate, input.captureDate, input.caption, `manual/${mediaId}.jpg`, sha, now, now);
 
     const insertAsset = db.prepare(
       `
       INSERT INTO photo_assets (
         id, photo_id, asset_kind, bucket, storage_key, mime_type,
-        byte_size, sha256, is_public, metadata, created_at
-      ) VALUES (?, ?, ?, ?, ?, 'image/jpeg', ?, ?, ?, '{}', ?)
+        width, height, byte_size, sha256, is_public, metadata, created_at
+      ) VALUES (?, ?, ?, ?, ?, 'image/jpeg', ?, ?, ?, ?, ?, '{}', ?)
     `
     );
-    insertAsset.run(crypto.randomUUID(), id, "original", "originals", `${mediaId}.jpg`, input.imageBytes.length, sha, 0, now);
-    insertAsset.run(crypto.randomUUID(), id, "display", "public-photos", `display/${mediaId}.jpg`, input.imageBytes.length, sha, 1, now);
-    insertAsset.run(crypto.randomUUID(), id, "thumbnail", "public-photos", `thumb/${mediaId}.jpg`, input.imageBytes.length, sha, 1, now);
+    for (const a of assets) {
+      insertAsset.run(crypto.randomUUID(), id, a.kind, a.bucket, a.key, a.w, a.h, a.bytes.length, shaOf(Buffer.from(a.bytes)), a.pub ? 1 : 0, now);
+    }
 
     db.prepare(
       `
@@ -1310,16 +1574,19 @@ export async function createManualAdminPhoto(input: {
 
     db.prepare(
       `
+      INSERT INTO date_overrides (
+        id, photo_id, instagram_media_id, original_day_number, original_capture_date,
+        corrected_day_number, corrected_capture_date, corrected_caption, reason, resolved_by, active, created_at, updated_at
+      ) VALUES (?, ?, ?, NULL, NULL, ?, ?, NULL, ?, ?, 1, ?, ?)
+    `
+    ).run(crypto.randomUUID(), id, mediaId, input.dayNumber, input.captureDate, reason, actor, now, now);
+
+    db.prepare(
+      `
       INSERT INTO audit_logs (id, actor, action, entity_type, entity_id, before_state, after_state, metadata, created_at)
       VALUES (?, ?, 'manual_photo_add', 'photos', ?, NULL, ?, '{}', ?)
     `
-    ).run(
-      crypto.randomUUID(),
-      input.actor || "owner",
-      id,
-      JSON.stringify({ mediaId, dayNumber: input.dayNumber, captureDate: input.captureDate }),
-      now
-    );
+    ).run(crypto.randomUUID(), actor, id, JSON.stringify({ mediaId, dayNumber: input.dayNumber, captureDate: input.captureDate }), now);
     db.exec("COMMIT;");
     return { id, instagramMediaId: mediaId };
   } catch (err) {

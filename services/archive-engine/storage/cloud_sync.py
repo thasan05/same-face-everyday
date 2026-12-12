@@ -38,14 +38,41 @@ def _guess_mime(key: str) -> str:
     return guessed or "application/octet-stream"
 
 
+MIGRATIONS_DIR = Path(__file__).resolve().parents[3] / "database" / "migrations"
+
+
+def apply_migrations(database_url: str, migrations_dir: Path | None = None) -> list[str]:
+    """Apply every database/migrations/*.sql file in name order (each file is idempotent)."""
+    import psycopg
+
+    mig_dir = migrations_dir or MIGRATIONS_DIR
+    files = sorted(mig_dir.glob("*.sql"))
+    if not files:
+        raise FileNotFoundError(f"No migrations found in {mig_dir}")
+    applied: list[str] = []
+    with psycopg.connect(database_url) as pg:
+        with pg.transaction():
+            for sql_file in files:
+                pg.execute(sql_file.read_text(encoding="utf-8"))
+                applied.append(sql_file.name)
+    return applied
+
+
 def sync_local_archive_to_cloud(
     data_dir: Path,
     database_url: str,
     storage: StorageBackend,
     force_upload: bool = False,
     apply_schema: bool = True,
+    overwrite: bool = False,
 ) -> dict[str, Any]:
-    """Sync SQLite archive metadata and all 5 buckets to PostgreSQL & Cloud Storage idempotently."""
+    """Copy the local SQLite archive and its 5 buckets into Postgres + cloud storage.
+
+    Postgres is the production source of truth, so by default this only inserts rows
+    that are missing there: admin edits made on the live site (publication status,
+    overrides, settings) are never replaced by older local values. Pass
+    `overwrite=True` to force the local values for rows that already exist.
+    """
     import psycopg
     from psycopg.rows import dict_row
 
@@ -69,22 +96,64 @@ def sync_local_archive_to_cloud(
 
     import_id_map: dict[str, str] = {}
     photo_id_map: dict[str, str] = {}
+    photos_kept = 0
 
     with psycopg.connect(database_url, row_factory=dict_row) as pg:
         with pg.transaction():
             reg = pg.execute("SELECT to_regclass('public.photos') AS tbl").fetchone()
             if apply_schema or (reg and reg["tbl"] is None):
-                mig_dir = Path(__file__).resolve().parents[3] / "database" / "migrations"
-                for sql_name in ("0001_initial_schema.sql", "0002_storage_buckets.sql"):
-                    sql_file = mig_dir / sql_name
-                    if sql_file.is_file():
-                        pg.execute(sql_file.read_text(encoding="utf-8"))
+                for sql_file in sorted(MIGRATIONS_DIR.glob("*.sql")):
+                    pg.execute(sql_file.read_text(encoding="utf-8"))
+
+            conflict_photos = (
+                """ON CONFLICT (instagram_media_id) DO UPDATE SET
+                      day_number = EXCLUDED.day_number,
+                      capture_date = EXCLUDED.capture_date,
+                      caption_date = EXCLUDED.caption_date,
+                      verification_status = EXCLUDED.verification_status,
+                      publication_status = EXCLUDED.publication_status,
+                      source_export_id = COALESCE(EXCLUDED.source_export_id, public.photos.source_export_id)"""
+                if overwrite
+                else "ON CONFLICT (instagram_media_id) DO NOTHING"
+            )
+            conflict_meta = (
+                """ON CONFLICT (photo_id) DO UPDATE SET
+                      camera_metadata = EXCLUDED.camera_metadata,
+                      private_metadata = EXCLUDED.private_metadata,
+                      has_binary_exif = EXCLUDED.has_binary_exif"""
+                if overwrite
+                else "ON CONFLICT (photo_id) DO NOTHING"
+            )
+            conflict_overrides = (
+                """ON CONFLICT (instagram_media_id) DO UPDATE SET
+                      photo_id = EXCLUDED.photo_id,
+                      corrected_day_number = EXCLUDED.corrected_day_number,
+                      corrected_capture_date = EXCLUDED.corrected_capture_date,
+                      corrected_caption = EXCLUDED.corrected_caption,
+                      reason = EXCLUDED.reason,
+                      resolved_by = EXCLUDED.resolved_by,
+                      active = EXCLUDED.active"""
+                if overwrite
+                else "ON CONFLICT (instagram_media_id) DO NOTHING"
+            )
+            conflict_assets = (
+                """ON CONFLICT (bucket, storage_key) DO UPDATE SET
+                      photo_id = EXCLUDED.photo_id,
+                      byte_size = EXCLUDED.byte_size,
+                      sha256 = EXCLUDED.sha256,
+                      is_public = EXCLUDED.is_public,
+                      metadata = EXCLUDED.metadata"""
+                if overwrite
+                else "ON CONFLICT (bucket, storage_key) DO NOTHING"
+            )
 
             # 1. project_settings singleton
             if settings_rows:
                 s = settings_rows[0]
                 existing_set = pg.execute("SELECT id FROM public.project_settings LIMIT 1").fetchone()
-                if existing_set:
+                if existing_set and not overwrite:
+                    pass
+                elif existing_set:
                     pg.execute(
                         """
                         UPDATE public.project_settings
@@ -181,15 +250,9 @@ def sync_local_archive_to_cloud(
                       source_export_id, source_filename, sha256, perceptual_hash,
                       verification_status, publication_status, created_at, updated_at
                     ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (instagram_media_id) DO UPDATE SET
-                      day_number = EXCLUDED.day_number,
-                      capture_date = EXCLUDED.capture_date,
-                      caption_date = EXCLUDED.caption_date,
-                      verification_status = EXCLUDED.verification_status,
-                      publication_status = EXCLUDED.publication_status,
-                      source_export_id = COALESCE(EXCLUDED.source_export_id, public.photos.source_export_id)
-                    RETURNING id
-                    """,
+                    """
+                    + conflict_photos
+                    + " RETURNING id",
                     (
                         p["id"],
                         p["instagram_media_id"],
@@ -215,6 +278,11 @@ def sync_local_archive_to_cloud(
                         p["updated_at"],
                     ),
                 ).fetchone()
+                if row is None:  # already in Postgres and left untouched
+                    row = pg.execute(
+                        "SELECT id FROM public.photos WHERE instagram_media_id = %s", (p["instagram_media_id"],)
+                    ).fetchone()
+                    photos_kept += 1
                 assert row is not None
                 photo_id_map[str(p["id"])] = str(row["id"])
 
@@ -230,11 +298,8 @@ def sync_local_archive_to_cloud(
                       creation_time_raw, update_time_raw, publish_mode,
                       has_binary_exif, created_at, updated_at
                     ) VALUES (%s, %s, %s::jsonb, %s::jsonb, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (photo_id) DO UPDATE SET
-                      camera_metadata = EXCLUDED.camera_metadata,
-                      private_metadata = EXCLUDED.private_metadata,
-                      has_binary_exif = EXCLUDED.has_binary_exif
-                    """,
+                    """
+                    + conflict_meta,
                     (
                         m["id"],
                         pg_pid,
@@ -259,15 +324,8 @@ def sync_local_archive_to_cloud(
                       corrected_day_number, corrected_capture_date, corrected_caption,
                       reason, resolved_by, active, created_at, updated_at
                     ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (instagram_media_id) DO UPDATE SET
-                      photo_id = EXCLUDED.photo_id,
-                      corrected_day_number = EXCLUDED.corrected_day_number,
-                      corrected_capture_date = EXCLUDED.corrected_capture_date,
-                      corrected_caption = EXCLUDED.corrected_caption,
-                      reason = EXCLUDED.reason,
-                      resolved_by = EXCLUDED.resolved_by,
-                      active = EXCLUDED.active
-                    """,
+                    """
+                    + conflict_overrides,
                     (
                         ov["id"],
                         pg_pid,
@@ -294,13 +352,8 @@ def sync_local_archive_to_cloud(
                       id, photo_id, asset_kind, bucket, storage_key, mime_type,
                       width, height, byte_size, sha256, is_public, metadata, created_at
                     ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
-                    ON CONFLICT (bucket, storage_key) DO UPDATE SET
-                      photo_id = EXCLUDED.photo_id,
-                      byte_size = EXCLUDED.byte_size,
-                      sha256 = EXCLUDED.sha256,
-                      is_public = EXCLUDED.is_public,
-                      metadata = EXCLUDED.metadata
-                    """,
+                    """
+                    + conflict_assets,
                     (
                         a["id"],
                         pg_pid,
@@ -398,6 +451,8 @@ def sync_local_archive_to_cloud(
 
     return {
         "photos_synced": len(photo_rows),
+        "photos_already_in_postgres_kept": photos_kept,
+        "overwrite": overwrite,
         "assets_synced": len(asset_rows),
         "overrides_synced": len(override_rows),
         "objects_uploaded": uploaded,

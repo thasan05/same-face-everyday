@@ -30,12 +30,15 @@ export async function runArchiveEngineCli(args: string[], timeoutMs = 120_000): 
   const engineRoot = resolveArchiveEngineRoot();
   const py = resolvePythonBinary(engineRoot);
   if (!py) {
-    throw new Error("Local archive-engine Python runtime not found; queued for background worker.");
+    throw new Error("Archive engine (Python) not found next to the site; queued for the archive engine on your computer.");
   }
   const dataDir = resolveDataDir();
   const cliPath = path.join(engineRoot, "cli.py");
-  const { stdout } = await execFileAsync(py, [cliPath, "--data-dir", dataDir, ...args], {
+  // The engine works on the same database as the site: Postgres when DATABASE_URL is set.
+  const backend = process.env.ARCHIVE_BACKEND || (process.env.DATABASE_URL ? "cloud" : "local");
+  const { stdout } = await execFileAsync(py, [cliPath, "--data-dir", dataDir, "--backend", backend, ...args], {
     cwd: engineRoot,
+    env: { ...process.env, ARCHIVE_BACKEND: backend },
     timeout: timeoutMs,
     maxBuffer: 10 * 1024 * 1024,
   });

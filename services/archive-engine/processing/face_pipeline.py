@@ -271,8 +271,19 @@ def generate_contact_sheet(
     return out_buf.getvalue(), (width, height)
 
 
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _signature(*parts: Any) -> str:
+    digest = hashlib.sha256()
+    for part in parts:
+        digest.update(str(part).encode("utf-8"))
+        digest.update(b"\x00")
+    return digest.hexdigest()
+
+
 def _record_processed_asset(
-    conn: Any,
     repo: SQLiteArchiveRepository,
     storage: StorageBackend,
     bucket: str,
@@ -282,24 +293,70 @@ def _record_processed_asset(
     photo_id: str | None = None,
     size: tuple[int, int] | None = None,
     metadata: dict[str, Any] | None = None,
+    content_type: str = "image/jpeg",
 ) -> None:
-    stored = storage.put_bytes(bucket, key, data, content_type="image/jpeg")
-    repo.upsert_asset_in_tx(
-        conn,
+    """Upload one generated file and record it in its own short transaction."""
+    stored = storage.put_bytes(bucket, key, data, content_type=content_type)
+    repo.record_asset(
         {
             "photo_id": photo_id,
             "asset_kind": asset_kind,
             "bucket": bucket,
             "storage_key": stored.key,
-            "mime_type": "image/jpeg",
+            "mime_type": content_type,
             "width": size[0] if size else None,
             "height": size[1] if size else None,
             "byte_size": stored.byte_size,
             "sha256": stored.sha256,
             "is_public": True,
             "metadata": metadata or {},
-        },
+        }
     )
+
+
+class _OutputCache:
+    """Skips regenerating an output whose inputs have not changed since the last run."""
+
+    def __init__(self, repo: SQLiteArchiveRepository, storage: StorageBackend, full: bool) -> None:
+        self.storage = storage
+        self.full = full
+        self._by_key = {(a["bucket"], a["storage_key"]): a for a in repo.list_assets()}
+        self.skipped = 0
+
+    def is_current(self, bucket: str, key: str, signature: str) -> bool:
+        if self.full:
+            return False
+        existing = self._by_key.get((bucket, key))
+        if not existing or (existing.get("metadata") or {}).get("input_signature") != signature:
+            return False
+        if not self.storage.exists(bucket, key):
+            return False
+        self.skipped += 1
+        return True
+
+    def get(self, bucket: str, key: str) -> dict[str, Any] | None:
+        return self._by_key.get((bucket, key))
+
+
+def _load_original(
+    storage: StorageBackend,
+    photo: dict[str, Any],
+    assets: list[dict[str, Any]],
+) -> bytes:
+    from importers.pipeline import original_storage_key
+
+    key = original_storage_key(photo, assets)
+    if storage.exists("originals", key):
+        return storage.get_bytes("originals", key)
+    return storage.get_bytes("public-photos", f"display/{photo['instagram_media_id']}.jpg")
+
+
+def _assets_by_photo(repo: SQLiteArchiveRepository) -> dict[str, list[dict[str, Any]]]:
+    out: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for a in repo.list_assets(["original", "aligned"]):
+        if a.get("photo_id"):
+            out[a["photo_id"]].append(a)
+    return out
 
 
 def regenerate_thumbnails(
@@ -307,45 +364,55 @@ def regenerate_thumbnails(
     storage: StorageBackend,
     media_ids: list[str] | None = None,
 ) -> dict[str, int]:
-    """Regenerate EXIF-stripped display and thumbnail JPEGs from immutable originals."""
-    from importers.pipeline import generate_sanitized_variants
+    """Rebuild EXIF-stripped display and thumbnail JPEGs from originals (published photos only)."""
+    from importers.pipeline import is_publicly_visible, sync_public_assets, write_public_variants
 
-    photos = repo.list_photos()
     target_set = set(media_ids) if media_ids else None
+    assets = _assets_by_photo(repo)
     updated = 0
-    with repo.transaction() as conn:
-        for p in photos:
-            mid = p["instagram_media_id"]
-            if target_set is not None and mid not in target_set:
-                continue
-            orig_key = f"{mid}.jpg"
-            if not storage.exists("originals", orig_key):
-                continue
-            raw_bytes = storage.get_bytes("originals", orig_key)
-            disp_bytes, disp_size, thumb_bytes, thumb_size = generate_sanitized_variants(raw_bytes)
-            disp_obj = storage.put_bytes("public-photos", f"display/{mid}.jpg", disp_bytes, "image/jpeg")
-            thumb_obj = storage.put_bytes("public-photos", f"thumb/{mid}.jpg", thumb_bytes, "image/jpeg")
-            for kind, obj, sz in (
-                ("display", disp_obj, disp_size),
-                ("thumbnail", thumb_obj, thumb_size),
-            ):
-                repo.upsert_asset_in_tx(
-                    conn,
-                    {
-                        "photo_id": p["id"],
-                        "asset_kind": kind,
-                        "bucket": "public-photos",
-                        "storage_key": obj.key,
-                        "mime_type": "image/jpeg",
-                        "width": sz[0],
-                        "height": sz[1],
-                        "byte_size": obj.byte_size,
-                        "sha256": obj.sha256,
-                        "is_public": True,
-                    },
-                )
-            updated += 1
+    for p in repo.list_photos():
+        mid = p["instagram_media_id"]
+        if target_set is not None and mid not in target_set:
+            continue
+        if not is_publicly_visible(p):
+            continue
+        try:
+            raw_bytes = _load_original(storage, p, assets.get(p["id"], []))
+        except (FileNotFoundError, OSError):
+            continue
+        write_public_variants(repo, storage, p, raw_bytes)
+        updated += 1
+    sync_public_assets(repo, storage, media_ids=media_ids)
     return {"thumbnails_regenerated": updated}
+
+
+def _align_and_record(
+    repo: SQLiteArchiveRepository,
+    storage: StorageBackend,
+    photo: dict[str, Any],
+    assets: list[dict[str, Any]],
+    target_size: int,
+) -> AlignmentResult:
+    raw_bytes = _load_original(storage, photo, assets)
+    res = align_portrait(raw_bytes, target_size=target_size)
+    _record_processed_asset(
+        repo,
+        storage,
+        bucket="processed",
+        key=f"aligned/{photo['instagram_media_id']}.jpg",
+        data=res.jpeg_bytes,
+        asset_kind="aligned",
+        photo_id=photo["id"],
+        size=res.output_size,
+        metadata={
+            "alignment_status": res.status,
+            "confidence": res.confidence,
+            "backend": res.detector_backend,
+            "source_sha256": photo.get("sha256"),
+            "target_size": target_size,
+        },
+    )
+    return res
 
 
 def reprocess_alignment(
@@ -354,47 +421,42 @@ def reprocess_alignment(
     media_ids: list[str] | None = None,
     target_size: int = 768,
 ) -> dict[str, int]:
-    """Re-align selected (or all) verified portraits without altering originals."""
-    photos = repo.list_public_photos()
+    """Re-align selected (or all) published portraits without altering originals."""
+    from importers.pipeline import is_publicly_visible
+
     target_set = set(media_ids) if media_ids else None
-    aligned_count = 0
-    low_conf = 0
-    failed = 0
-    with repo.transaction() as conn:
-        for p in photos:
-            mid = p["instagram_media_id"]
-            if target_set is not None and mid not in target_set:
-                continue
-            orig_key = f"{mid}.jpg"
-            raw_bytes = (
-                storage.get_bytes("originals", orig_key)
-                if storage.exists("originals", orig_key)
-                else storage.get_bytes("public-photos", f"display/{mid}.jpg")
-            )
-            res = align_portrait(raw_bytes, target_size=target_size)
-            if res.status == "aligned":
-                aligned_count += 1
-            elif res.status == "low_confidence":
-                low_conf += 1
-            else:
-                failed += 1
-            _record_processed_asset(
-                conn,
-                repo,
-                storage,
-                bucket="processed",
-                key=f"aligned/{mid}.jpg",
-                data=res.jpeg_bytes,
-                asset_kind="aligned",
-                photo_id=p["id"],
-                size=res.output_size,
-                metadata={
-                    "alignment_status": res.status,
-                    "confidence": res.confidence,
-                    "backend": res.detector_backend,
-                },
-            )
-    return {"aligned": aligned_count, "low_confidence": low_conf, "failed": failed}
+    assets = _assets_by_photo(repo)
+    counts = {"aligned": 0, "low_confidence": 0, "failed": 0}
+    for p in repo.list_photos():
+        if target_set is not None and p["instagram_media_id"] not in target_set:
+            continue
+        if not is_publicly_visible(p):
+            continue
+        res = _align_and_record(repo, storage, p, assets.get(p["id"], []), target_size)
+        counts[res.status if res.status in counts else "failed"] += 1
+    return counts
+
+
+def _moving_average_frames(
+    items: list[tuple[int, str, bytes]],
+    window_days: int,
+    size: int = 512,
+) -> list[tuple[int, str, bytes]]:
+    """Streamed moving average: holds at most `window_days` decoded uint8 frames."""
+    from collections import deque
+
+    window: deque[np.ndarray] = deque()
+    running = np.zeros((size, size, 3), dtype=np.float64)
+    out: list[tuple[int, str, bytes]] = []
+    for dnum, cdate, jpg in items:
+        frame = cv2.resize(_decode_rgb_image(jpg), (size, size), interpolation=cv2.INTER_AREA)
+        running += frame
+        window.append(frame)
+        if len(window) > window_days:
+            running -= window.popleft()
+        avg_img = np.clip(running / len(window), 0.0, 255.0).astype(np.uint8)
+        out.append((dnum, cdate, _encode_jpeg(avg_img, quality=88)))
+    return out
 
 
 def run_archive_processing(
@@ -403,109 +465,118 @@ def run_archive_processing(
     target_size: int = 768,
     render_videos: bool = True,
     fps: int = 12,
+    full: bool = False,
 ) -> dict[str, Any]:
-    """Align verified published portraits and generate composites, contact sheets, and optional videos."""
+    """Align published portraits and build composites, contact sheets and films.
+
+    Incremental by default: a portrait is re-aligned only when its original or the
+    target size changed, and each composite, contact sheet and film is rebuilt only
+    when the frames that feed it changed. `full=True` rebuilds everything. Each output
+    is written in its own short transaction, so the admin console is never blocked.
+    """
     from processing.video_pipeline import find_ffmpeg_binary, render_video_sequence
 
     photos = repo.list_public_photos()
     if not photos:
         return {"processed_count": 0, "aligned_count": 0, "low_confidence_count": 0, "failed_count": 0}
 
+    cache = _OutputCache(repo, storage, full)
+    full_rows = {p["id"]: p for p in repo.list_photos()}
+    assets = _assets_by_photo(repo)
+
     aligned_frames: list[tuple[int, str, bytes, str]] = []
-    display_frames: list[tuple[int, str, bytes]] = []
     aligned_count = 0
     low_conf_count = 0
     failed_count = 0
+    realigned = 0
 
-    with repo.transaction() as conn:
-        for p in photos:
-            media_id = p["instagram_media_id"]
-            day_num = int(p["day_number"])
-            cap_date = str(p["capture_date"])
-            orig_key = f"{media_id}.jpg"
-            if storage.exists("originals", orig_key):
-                raw_bytes = storage.get_bytes("originals", orig_key)
-            else:
-                raw_bytes = storage.get_bytes("public-photos", f"display/{media_id}.jpg")
+    for p in photos:
+        media_id = p["instagram_media_id"]
+        day_num = int(p["day_number"])
+        cap_date = str(p["capture_date"])
+        row = full_rows.get(p["id"], p)
+        key = f"aligned/{media_id}.jpg"
+        existing = cache.get("processed", key)
+        meta = (existing or {}).get("metadata") or {}
+        jpeg_bytes: bytes | None = None
+        status = str(meta.get("alignment_status") or "")
+        # Portraits aligned before this metadata existed carry no source hash; originals are
+        # immutable, so they count as current when their stored size matches.
+        same_source = "source_sha256" not in meta or meta.get("source_sha256") == row.get("sha256")
+        stored_size = int(meta.get("target_size") or (existing or {}).get("width") or 0)
+        if not full and existing is not None and same_source and stored_size == target_size and status:
+            try:
+                jpeg_bytes = storage.get_bytes("processed", key)
+            except (FileNotFoundError, OSError):
+                jpeg_bytes = None
+        if jpeg_bytes is None:
+            res = _align_and_record(repo, storage, row, assets.get(p["id"], []), target_size)
+            jpeg_bytes, status = res.jpeg_bytes, res.status
+            realigned += 1
+        if status == "aligned":
+            aligned_count += 1
+        elif status == "low_confidence":
+            low_conf_count += 1
+        else:
+            failed_count += 1
+        aligned_frames.append((day_num, cap_date, jpeg_bytes, status))
 
-            disp_key = f"display/{media_id}.jpg"
-            if storage.exists("public-photos", disp_key):
-                display_frames.append((day_num, cap_date, storage.get_bytes("public-photos", disp_key)))
+    frame_sig = {id(f): _sha(f[2]) for f in aligned_frames}
 
-            aligned = align_portrait(raw_bytes, target_size=target_size)
-            if aligned.status == "aligned":
-                aligned_count += 1
-            elif aligned.status == "low_confidence":
-                low_conf_count += 1
-            else:
-                failed_count += 1
+    def _sig_for(frames: list[Any], *params: Any) -> str:
+        return _signature(*params, *[f"{f[0]}:{f[1]}:{frame_sig.get(id(f)) or _sha(f[2])}" for f in frames])
 
+    usable = [f for f in aligned_frames if f[3] != "failed"] or aligned_frames
+
+    # Rolling average snapshots (7d, 30d, 60d, 90d)
+    rolling_generated: list[str] = []
+    for window in (7, 30, 60, 90):
+        if len(usable) >= min(window, 3):
+            subset = usable[-window:]
+            key = f"composites/rolling-{window}d.jpg"
+            sig = _sig_for(subset, "rolling", window, target_size)
+            rolling_generated.append(key)
+            if cache.is_current("processed", key, sig):
+                continue
+            comp_bytes = compute_average_composite([f[2] for f in subset], target_size=(target_size, target_size))
             _record_processed_asset(
-                conn,
                 repo,
                 storage,
                 bucket="processed",
-                key=f"aligned/{media_id}.jpg",
-                data=aligned.jpeg_bytes,
-                asset_kind="aligned",
-                photo_id=p["id"],
-                size=aligned.output_size,
+                key=key,
+                data=comp_bytes,
+                asset_kind="rolling_average",
+                size=(target_size, target_size),
                 metadata={
-                    "alignment_status": aligned.status,
-                    "confidence": aligned.confidence,
-                    "backend": aligned.detector_backend,
+                    "computational_composite": True,
+                    "period_key": f"{window}d",
+                    "label": f"{window}-Day Rolling Average",
+                    "frame_count": len(subset),
+                    "start_day": subset[0][0],
+                    "end_day": subset[-1][0],
+                    "input_signature": sig,
                 },
             )
-            aligned_frames.append((day_num, cap_date, aligned.jpeg_bytes, aligned.status))
 
-        usable = [f for f in aligned_frames if f[3] != "failed"]
-        if not usable:
-            usable = aligned_frames
+    # Group frames per month and per year
+    by_month: dict[str, list[tuple[int, str, bytes]]] = defaultdict(list)
+    by_year: dict[str, list[tuple[int, str, bytes]]] = defaultdict(list)
+    any_usable = any(f[3] != "failed" for f in aligned_frames)
+    for frame in aligned_frames:
+        day_num, cap_date, jpg_bytes, status = frame
+        if status != "failed" or not any_usable:
+            item = (day_num, cap_date, jpg_bytes)
+            frame_sig[id(item)] = frame_sig[id(frame)]
+            by_month[cap_date[:7]].append(item)
+            by_year[cap_date[:4]].append(item)
 
-        # Rolling average snapshots (7d, 30d, 60d, 90d)
-        rolling_generated: list[str] = []
-        for window in (7, 30, 60, 90):
-            if len(usable) >= min(window, 3):
-                subset = usable[-window:]
-                comp_bytes = compute_average_composite(
-                    [f[2] for f in subset],
-                    target_size=(target_size, target_size),
-                )
-                key = f"composites/rolling-{window}d.jpg"
-                _record_processed_asset(
-                    conn,
-                    repo,
-                    storage,
-                    bucket="processed",
-                    key=key,
-                    data=comp_bytes,
-                    asset_kind="rolling_average",
-                    size=(target_size, target_size),
-                    metadata={
-                        "computational_composite": True,
-                        "period_key": f"{window}d",
-                        "label": f"{window}-Day Rolling Average",
-                        "frame_count": len(subset),
-                        "start_day": subset[0][0],
-                        "end_day": subset[-1][0],
-                    },
-                )
-                rolling_generated.append(key)
-
-        # Monthly composites and contact sheets
-        by_month: dict[str, list[tuple[int, str, bytes]]] = defaultdict(list)
-        by_year: dict[str, list[tuple[int, str, bytes]]] = defaultdict(list)
-        for day_num, cap_date, jpg_bytes, status in aligned_frames:
-            ym = cap_date[:7]
-            yr = cap_date[:4]
-            if status != "failed" or not any(f[3] != "failed" for f in aligned_frames):
-                by_month[ym].append((day_num, cap_date, jpg_bytes))
-                by_year[yr].append((day_num, cap_date, jpg_bytes))
-
-        for ym, items in sorted(by_month.items()):
+    month_sigs: dict[str, str] = {}
+    for ym, items in sorted(by_month.items()):
+        sig = _sig_for(items, "month", ym, target_size)
+        month_sigs[ym] = sig
+        if not cache.is_current("processed", f"composites/monthly-{ym}.jpg", sig):
             m_comp = compute_average_composite([i[2] for i in items], target_size=(target_size, target_size))
             _record_processed_asset(
-                conn,
                 repo,
                 storage,
                 bucket="processed",
@@ -518,11 +589,12 @@ def run_archive_processing(
                     "period_key": ym,
                     "label": f"Monthly Composite {ym}",
                     "frame_count": len(items),
+                    "input_signature": sig,
                 },
             )
+        if not cache.is_current("contact-sheets", f"monthly/{ym}.jpg", sig):
             sheet_bytes, sheet_size = generate_contact_sheet(items, title=f"MONTH {ym}", columns=6, cell_size=200)
             _record_processed_asset(
-                conn,
                 repo,
                 storage,
                 bucket="contact-sheets",
@@ -530,14 +602,21 @@ def run_archive_processing(
                 data=sheet_bytes,
                 asset_kind="contact_sheet",
                 size=sheet_size,
-                metadata={"period_key": ym, "label": f"Contact Sheet {ym}", "frame_count": len(items)},
+                metadata={
+                    "period_key": ym,
+                    "label": f"Contact Sheet {ym}",
+                    "frame_count": len(items),
+                    "input_signature": sig,
+                },
             )
 
-        # Annual composites and contact sheets
-        for yr, items in sorted(by_year.items()):
+    year_sigs: dict[str, str] = {}
+    for yr, items in sorted(by_year.items()):
+        sig = _sig_for(items, "year", yr, target_size)
+        year_sigs[yr] = sig
+        if not cache.is_current("processed", f"composites/annual-{yr}.jpg", sig):
             a_comp = compute_average_composite([i[2] for i in items], target_size=(target_size, target_size))
             _record_processed_asset(
-                conn,
                 repo,
                 storage,
                 bucket="processed",
@@ -550,11 +629,12 @@ def run_archive_processing(
                     "period_key": yr,
                     "label": f"{yr} Annual Composite",
                     "frame_count": len(items),
+                    "input_signature": sig,
                 },
             )
+        if not cache.is_current("contact-sheets", f"annual/{yr}.jpg", sig):
             sheet_bytes, sheet_size = generate_contact_sheet(items, title=f"EDITION {yr}", columns=12, cell_size=140)
             _record_processed_asset(
-                conn,
                 repo,
                 storage,
                 bucket="contact-sheets",
@@ -562,200 +642,143 @@ def run_archive_processing(
                 data=sheet_bytes,
                 asset_kind="contact_sheet",
                 size=sheet_size,
-                metadata={"period_key": yr, "label": f"{yr} Annual Contact Sheet", "frame_count": len(items)},
+                metadata={
+                    "period_key": yr,
+                    "label": f"{yr} Annual Contact Sheet",
+                    "frame_count": len(items),
+                    "input_signature": sig,
+                },
             )
 
-        videos_generated: list[str] = []
-        ffmpeg_bin = find_ffmpeg_binary() if render_videos else None
-        if render_videos and ffmpeg_bin is not None:
-            import tempfile
+    videos_generated: list[str] = []
+    ffmpeg_bin = find_ffmpeg_binary() if render_videos else None
+    if render_videos and ffmpeg_bin is not None:
+        import tempfile
 
-            with tempfile.TemporaryDirectory() as td:
-                tmp_dir = Path(td)
-                for yr, items in sorted(by_year.items()):
-                    # 1. Chronological aligned film
-                    chron_mp4 = tmp_dir / f"{yr}-chronological.mp4"
-                    chron_res = render_video_sequence(
-                        items,
-                        chron_mp4,
-                        fps=fps,
-                        resolution=720,
-                        ffmpeg_bin=ffmpeg_bin,
+        def _store_film(path: Path, key: str, width: int, metadata: dict[str, Any]) -> None:
+            _record_processed_asset(
+                repo,
+                storage,
+                bucket="films",
+                key=key,
+                data=path.read_bytes(),
+                asset_kind="video",
+                size=(width, width),
+                metadata=metadata,
+                content_type="video/mp4",
+            )
+            path.unlink(missing_ok=True)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_dir = Path(td)
+            for yr, items in sorted(by_year.items()):
+                base_sig = year_sigs[yr]
+
+                # 1. Chronological aligned film
+                key = f"{yr}-chronological.mp4"
+                sig = _signature(base_sig, "chronological", fps)
+                videos_generated.append(key)
+                if not cache.is_current("films", key, sig):
+                    out = tmp_dir / key
+                    res = render_video_sequence(
+                        items, out, fps=fps, resolution=720, ffmpeg_bin=ffmpeg_bin,
                         subtitle_prefix="CHRONOLOGICAL ARCHIVE",
                     )
-                    mp4_bytes = chron_mp4.read_bytes()
-                    stored_v = storage.put_bytes("films", f"{yr}-chronological.mp4", mp4_bytes, content_type="video/mp4")
-                    repo.upsert_asset_in_tx(
-                        conn,
-                        {
-                            "photo_id": None,
-                            "asset_kind": "video",
-                            "bucket": "films",
-                            "storage_key": stored_v.key,
-                            "mime_type": "video/mp4",
-                            "width": 720,
-                            "height": 720,
-                            "byte_size": stored_v.byte_size,
-                            "sha256": stored_v.sha256,
-                            "is_public": True,
-                            "metadata": {
-                                "variant": "chronological",
-                                "period_key": yr,
-                                "label": f"{yr} Chronological Portrait Film",
-                                "frame_count": chron_res["frame_count"],
-                                "fps": fps,
-                            },
-                        },
+                    _store_film(out, key, 720, {
+                        "variant": "chronological",
+                        "period_key": yr,
+                        "label": f"{yr} Chronological Portrait Film",
+                        "frame_count": res["frame_count"],
+                        "fps": fps,
+                        "input_signature": sig,
+                    })
+
+                # 2. Moving average films (30-day and 60-day), streamed frame by frame
+                for window_days, variant_key, title_txt in (
+                    (30, "30d_moving_avg", "30-DAY MOVING AVERAGE"),
+                    (60, "60d_moving_avg", "60-DAY MOVING AVERAGE"),
+                ):
+                    if len(items) < window_days:
+                        continue
+                    slug = variant_key.replace("_", "-")
+                    key = f"{yr}-{slug}.mp4"
+                    sig = _signature(base_sig, variant_key, fps)
+                    videos_generated.append(key)
+                    if cache.is_current("films", key, sig):
+                        continue
+                    moving_frames = _moving_average_frames(items, window_days)
+                    out = tmp_dir / key
+                    res = render_video_sequence(
+                        moving_frames, out, fps=fps, resolution=512, ffmpeg_bin=ffmpeg_bin,
+                        subtitle_prefix=title_txt,
                     )
-                    videos_generated.append(stored_v.key)
+                    del moving_frames
+                    _store_film(out, key, 512, {
+                        "variant": variant_key,
+                        "computational_composite": True,
+                        "period_key": yr,
+                        "label": f"{yr} {window_days}-Day Moving Average Film",
+                        "frame_count": res["frame_count"],
+                        "fps": fps,
+                        "input_signature": sig,
+                    })
 
-                    # 2. Moving average films (30-day and 60-day)
-                    for window_days, variant_key, title_txt in (
-                        (30, "30d_moving_avg", "30-DAY MOVING AVERAGE"),
-                        (60, "60d_moving_avg", "60-DAY MOVING AVERAGE"),
-                    ):
-                        if len(items) < window_days:
-                            continue
-                        moving_frames: list[tuple[int, str, bytes]] = []
-                        decoded_stack = [
-                            cv2.resize(_decode_rgb_image(i[2]), (512, 512), interpolation=cv2.INTER_AREA).astype(np.float64)
-                            for i in items
-                        ]
-                        running = np.zeros((512, 512, 3), dtype=np.float64)
-                        for idx_f, (dnum, cdate, _) in enumerate(items):
-                            running += decoded_stack[idx_f]
-                            if idx_f >= window_days:
-                                running -= decoded_stack[idx_f - window_days]
-                            denom = min(idx_f + 1, window_days)
-                            avg_img = np.clip(running / denom, 0.0, 255.0).astype(np.uint8)
-                            moving_frames.append((dnum, cdate, _encode_jpeg(avg_img, quality=88)))
-
-                        slug = variant_key.replace("_", "-")
-                        avg_mp4 = tmp_dir / f"{yr}-{slug}.mp4"
-                        avg_res = render_video_sequence(
-                            moving_frames,
-                            avg_mp4,
-                            fps=fps,
-                            resolution=512,
-                            ffmpeg_bin=ffmpeg_bin,
-                            subtitle_prefix=title_txt,
-                        )
-                        stored_avg = storage.put_bytes(
-                            "films", f"{yr}-{slug}.mp4", avg_mp4.read_bytes(), content_type="video/mp4"
-                        )
-                        repo.upsert_asset_in_tx(
-                            conn,
-                            {
-                                "photo_id": None,
-                                "asset_kind": "video",
-                                "bucket": "films",
-                                "storage_key": stored_avg.key,
-                                "mime_type": "video/mp4",
-                                "width": 512,
-                                "height": 512,
-                                "byte_size": stored_avg.byte_size,
-                                "sha256": stored_avg.sha256,
-                                "is_public": True,
-                                "metadata": {
-                                    "variant": variant_key,
-                                    "computational_composite": True,
-                                    "period_key": yr,
-                                    "label": f"{yr} {window_days}-Day Moving Average Film",
-                                    "frame_count": avg_res["frame_count"],
-                                    "fps": fps,
-                                },
-                            },
-                        )
-                        videos_generated.append(stored_avg.key)
-
-                    # 3. Monthly montage & Annual documentary
+                # 3. Monthly montage
+                key = f"{yr}-monthly-montage.mp4"
+                year_months = [ym for ym in sorted(by_month) if ym.startswith(yr)]
+                sig = _signature(base_sig, "monthly_montage", fps, *[month_sigs[ym] for ym in year_months])
+                if year_months:
+                    videos_generated.append(key)
+                if year_months and not cache.is_current("films", key, sig):
                     montage_frames: list[tuple[int, str, bytes]] = []
-                    for ym, m_items in sorted(by_month.items()):
-                        if ym.startswith(yr):
-                            m_comp_bytes = storage.get_bytes("processed", f"composites/monthly-{ym}.jpg")
-                            montage_frames.extend([m_items[0], m_items[len(m_items) // 2], m_items[-1]])
-                            for _ in range(max(3, fps // 2)):
-                                montage_frames.append((m_items[-1][0], f"{ym} COMPOSITE", m_comp_bytes))
-                    if montage_frames:
-                        mon_mp4 = tmp_dir / f"{yr}-monthly-montage.mp4"
-                        mon_res = render_video_sequence(
-                            montage_frames,
-                            mon_mp4,
-                            fps=max(6, fps // 2),
-                            resolution=640,
-                            ffmpeg_bin=ffmpeg_bin,
-                            subtitle_prefix="MONTHLY MONTAGE",
-                        )
-                        stored_mon = storage.put_bytes(
-                            "films", f"{yr}-monthly-montage.mp4", mon_mp4.read_bytes(), content_type="video/mp4"
-                        )
-                        repo.upsert_asset_in_tx(
-                            conn,
-                            {
-                                "photo_id": None,
-                                "asset_kind": "video",
-                                "bucket": "films",
-                                "storage_key": stored_mon.key,
-                                "mime_type": "video/mp4",
-                                "width": 640,
-                                "height": 640,
-                                "byte_size": stored_mon.byte_size,
-                                "sha256": stored_mon.sha256,
-                                "is_public": True,
-                                "metadata": {
-                                    "variant": "monthly_montage",
-                                    "period_key": yr,
-                                    "label": f"{yr} Monthly Montage",
-                                    "frame_count": mon_res["frame_count"],
-                                    "fps": max(6, fps // 2),
-                                },
-                            },
-                        )
-                        videos_generated.append(stored_mon.key)
+                    for ym in year_months:
+                        m_items = by_month[ym]
+                        m_comp_bytes = storage.get_bytes("processed", f"composites/monthly-{ym}.jpg")
+                        montage_frames.extend([m_items[0], m_items[len(m_items) // 2], m_items[-1]])
+                        for _ in range(max(3, fps // 2)):
+                            montage_frames.append((m_items[-1][0], f"{ym} COMPOSITE", m_comp_bytes))
+                    out = tmp_dir / key
+                    res = render_video_sequence(
+                        montage_frames, out, fps=max(6, fps // 2), resolution=640, ffmpeg_bin=ffmpeg_bin,
+                        subtitle_prefix="MONTHLY MONTAGE",
+                    )
+                    _store_film(out, key, 640, {
+                        "variant": "monthly_montage",
+                        "period_key": yr,
+                        "label": f"{yr} Monthly Montage",
+                        "frame_count": res["frame_count"],
+                        "fps": max(6, fps // 2),
+                        "input_signature": sig,
+                    })
 
+                # 4. Annual documentary
+                key = f"{yr}-annual-documentary.mp4"
+                sig = _signature(base_sig, "annual_documentary", fps)
+                videos_generated.append(key)
+                if not cache.is_current("films", key, sig):
                     annual_comp_bytes = storage.get_bytes("processed", f"composites/annual-{yr}.jpg")
                     doc_frames = list(items) + [(items[-1][0], f"{yr} COMPOSITE", annual_comp_bytes)] * max(6, fps)
-                    doc_mp4 = tmp_dir / f"{yr}-annual-documentary.mp4"
-                    doc_res = render_video_sequence(
-                        doc_frames,
-                        doc_mp4,
-                        fps=fps,
-                        resolution=720,
-                        ffmpeg_bin=ffmpeg_bin,
+                    out = tmp_dir / key
+                    res = render_video_sequence(
+                        doc_frames, out, fps=fps, resolution=720, ffmpeg_bin=ffmpeg_bin,
                         subtitle_prefix=f"{yr} ANNUAL DOCUMENTARY",
                     )
-                    stored_doc = storage.put_bytes(
-                        "films", f"{yr}-annual-documentary.mp4", doc_mp4.read_bytes(), content_type="video/mp4"
-                    )
-                    repo.upsert_asset_in_tx(
-                        conn,
-                        {
-                            "photo_id": None,
-                            "asset_kind": "video",
-                            "bucket": "films",
-                            "storage_key": stored_doc.key,
-                            "mime_type": "video/mp4",
-                            "width": 720,
-                            "height": 720,
-                            "byte_size": stored_doc.byte_size,
-                            "sha256": stored_doc.sha256,
-                            "is_public": True,
-                            "metadata": {
-                                "variant": "annual_documentary",
-                                "period_key": yr,
-                                "label": f"{yr} Annual Documentary",
-                                "frame_count": doc_res["frame_count"],
-                                "fps": fps,
-                            },
-                        },
-                    )
-                    videos_generated.append(stored_doc.key)
+                    _store_film(out, key, 720, {
+                        "variant": "annual_documentary",
+                        "period_key": yr,
+                        "label": f"{yr} Annual Documentary",
+                        "frame_count": res["frame_count"],
+                        "fps": fps,
+                        "input_signature": sig,
+                    })
 
     return {
         "processed_count": len(photos),
         "aligned_count": aligned_count,
         "low_confidence_count": low_conf_count,
         "failed_count": failed_count,
+        "realigned_count": realigned,
+        "outputs_unchanged": cache.skipped,
         "rolling_composites": rolling_generated,
         "months": sorted(by_month.keys()),
         "years": sorted(by_year.keys()),

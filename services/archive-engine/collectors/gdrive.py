@@ -39,6 +39,8 @@ class DriveExportItem:
     size_bytes: int = 0
     md5_checksum: str | None = None
     modified_time: str | None = None
+    # rclone only: path of the item relative to the remote root, including its folder.
+    remote_path: str | None = None
 
 
 class DriveClient(Protocol):
@@ -113,21 +115,29 @@ class GoogleDriveAPIClient:
         return items
 
     def download_file(self, item: DriveExportItem, dest_part_path: Path, resume: bool = True) -> None:
+        """Download a Drive file into `dest_part_path`.
+
+        Always starts from byte 0: MediaIoBaseDownload sets its own Range header from
+        its internal progress counter, so appending to a partial file would corrupt it.
+        `resume` is kept for interface compatibility; an already-complete .part file
+        (matching size) is reused.
+        """
         from googleapiclient.http import MediaIoBaseDownload
 
         dest_part_path.parent.mkdir(parents=True, exist_ok=True)
-        mode = "ab" if (resume and dest_part_path.exists()) else "wb"
+        if (
+            resume
+            and item.size_bytes
+            and dest_part_path.exists()
+            and dest_part_path.stat().st_size == item.size_bytes
+        ):
+            return
         req = self._service.files().get_media(fileId=item.drive_id)
-        with dest_part_path.open(mode) as fh:
-            if mode == "ab":
-                existing_size = dest_part_path.stat().st_size
-                if item.size_bytes and existing_size >= item.size_bytes:
-                    return
-                req.headers["Range"] = f"bytes={existing_size}-"
-            downloader = MediaIoBaseDownload(fh, req, chunksize=4 * 1024 * 1024)
+        with dest_part_path.open("wb") as fh:
+            downloader = MediaIoBaseDownload(fh, req, chunksize=8 * 1024 * 1024)
             done = False
             while not done:
-                _, done = downloader.next_chunk()
+                _, done = downloader.next_chunk(num_retries=3)
 
     def download_folder(self, item: DriveExportItem, dest_dir: Path) -> None:
         dest_dir.mkdir(parents=True, exist_ok=True)
@@ -174,6 +184,7 @@ class RcloneDriveClient:
                     size_bytes=int(e.get("Size") or 0),
                     md5_checksum=(e.get("Hashes") or {}).get("md5"),
                     modified_time=e.get("ModTime"),
+                    remote_path="/".join(p for p in (folder_id.strip("/"), str(e["Path"]).strip("/")) if p),
                 )
             )
         return items
@@ -181,14 +192,75 @@ class RcloneDriveClient:
     def download_file(self, item: DriveExportItem, dest_part_path: Path, resume: bool = True) -> None:
         dest_part_path.parent.mkdir(parents=True, exist_ok=True)
         subprocess.check_call(
-            [self.rclone_bin, "copyto", self._remote_spec(item.name), str(dest_part_path), "--partial"]
+            [self.rclone_bin, "copyto", self._remote_spec(item.remote_path or item.name), str(dest_part_path)]
         )
 
     def download_folder(self, item: DriveExportItem, dest_dir: Path) -> None:
         dest_dir.mkdir(parents=True, exist_ok=True)
         subprocess.check_call(
-            [self.rclone_bin, "copy", self._remote_spec(item.name), str(dest_dir)]
+            [self.rclone_bin, "copy", self._remote_spec(item.remote_path or item.name), str(dest_dir)]
         )
+
+
+def configured_drive_folder_from_env() -> str:
+    """GDRIVE_FOLDER_ID from the environment, ignoring .env.example placeholders."""
+    value = os.environ.get("GDRIVE_FOLDER_ID", "").strip()
+    if not value or value.startswith("CHANGE_ME") or value.startswith("YOUR_"):
+        return ""
+    return value
+
+
+def build_drive_client_from_env() -> "DriveClient":
+    """OAuth (default) or rclone, chosen by GDRIVE_AUTH_METHOD."""
+    method = os.environ.get("GDRIVE_AUTH_METHOD", "oauth").strip().lower()
+    if method == "rclone":
+        return RcloneDriveClient(
+            os.environ.get("RCLONE_REMOTE_NAME", "gdrive_sameface"),
+            remote_base_path=os.environ.get("RCLONE_REMOTE_BASE_PATH", ""),
+        )
+    cid = os.environ.get("GDRIVE_CLIENT_ID", "")
+    csec = os.environ.get("GDRIVE_CLIENT_SECRET", "")
+    rtok = os.environ.get("GDRIVE_REFRESH_TOKEN", "")
+    if not (cid and csec and rtok):
+        raise RuntimeError(
+            "Google Drive OAuth credentials are not configured (GDRIVE_CLIENT_ID, "
+            "GDRIVE_CLIENT_SECRET, GDRIVE_REFRESH_TOKEN), and GDRIVE_AUTH_METHOD is not 'rclone'"
+        )
+    return GoogleDriveAPIClient(cid, csec, rtok)
+
+
+def run_drive_collection(
+    repo: SQLiteArchiveRepository,
+    storage: StorageBackend,
+    data_dir: str | Path,
+    folder_id: str | None = None,
+) -> "CollectorCycleResult":
+    """One collector cycle with env-configured Drive client, notifier and staging folder."""
+    from archive_env import staging_dir
+    from notifications.notifier import NotificationConfig
+
+    data_dir = Path(data_dir)
+    staging = staging_dir(data_dir)
+    config = NotificationConfig.from_env(log_path=data_dir / "notifications.jsonl")
+    # Admin > Settings can override the alert recipients and channel chosen in .env.
+    admin_cfg = repo.get_settings().get("notification_config") or {}
+    if isinstance(admin_cfg, dict) and admin_cfg:
+        from dataclasses import replace
+
+        channel = str(admin_cfg.get("channel") or "").lower()
+        changes: dict[str, Any] = {}
+        if admin_cfg.get("telegram_chat_id"):
+            changes["telegram_chat_id"] = str(admin_cfg["telegram_chat_id"])
+        if admin_cfg.get("email_to"):
+            changes["email_to"] = str(admin_cfg["email_to"])
+        if channel in ("email", "none"):
+            changes["telegram_bot_token"] = ""
+        if channel in ("telegram", "none"):
+            changes["smtp_host"] = ""
+        config = replace(config, **changes)
+    notifier = NotificationDispatcher(config)
+    service = DriveCollectorService(build_drive_client_from_env(), repo, storage, staging, notifier=notifier)
+    return service.collect_once(folder_id=folder_id)
 
 
 def _is_candidate_export(item: DriveExportItem) -> bool:
@@ -298,9 +370,12 @@ class DriveCollectorService:
 
     def collect_once(self, folder_id: str | None = None) -> CollectorCycleResult:
         settings = self.repo.get_settings()
-        target_folder = folder_id or settings.get("gdrive_folder_id") or ""
+        target_folder = folder_id or settings.get("gdrive_folder_id") or configured_drive_folder_from_env()
         if not target_folder:
-            raise ValueError("Google Drive folder ID is not configured.")
+            raise ValueError(
+                "Google Drive folder ID is not configured. Set GDRIVE_FOLDER_ID in .env "
+                "or the Drive folder in Admin > Settings."
+            )
 
         self._acquire_lock()
         try:

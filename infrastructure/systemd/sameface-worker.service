@@ -7,9 +7,10 @@ Wants=network-online.target
 Type=simple
 User=sameface
 Group=sameface
+# Repository checkout lives at /opt/same-face-everyday (see docs/DEPLOYMENT.md).
 WorkingDirectory=/opt/same-face-everyday/services/archive-engine
-EnvironmentFile=/opt/sameface-everyday/.env
-ExecStart=/opt/sameface-everyday/services/archive-engine/.venv/bin/python -m collectors.worker
+EnvironmentFile=/opt/same-face-everyday/.env
+ExecStart=/opt/same-face-everyday/services/archive-engine/.venv/bin/python -m collectors.worker
 Restart=always
 RestartSec=10
 

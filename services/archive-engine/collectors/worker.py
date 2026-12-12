@@ -12,15 +12,15 @@ import signal
 import time
 from typing import Any, Callable
 
-from importers.pipeline import recalculate_archive_chronology, run_import
-from notifications.notifier import NotificationConfig, NotificationDispatcher
+from archive_env import default_data_dir, load_dotenv_if_present
+from importers.pipeline import recalculate_archive_chronology, run_import, sync_public_assets
 from processing.face_pipeline import (
     regenerate_thumbnails,
     reprocess_alignment,
     run_archive_processing,
 )
-from storage.buckets import LocalBucketStorage, R2StorageBackend, StorageBackend, SupabaseStorageBackend, create_backup_archive
-from storage.db import SQLiteArchiveRepository
+from storage.buckets import StorageBackend, build_storage, create_backup_archive
+from storage.db import PostgresArchiveRepository, SQLiteArchiveRepository, build_repository
 
 
 logger = logging.getLogger("sameface.worker")
@@ -59,33 +59,17 @@ def recover_stale_jobs(repo: SQLiteArchiveRepository, stale_after_seconds: int =
 
 
 def _run_drive_collection_job(repo: SQLiteArchiveRepository, storage: StorageBackend) -> None:
-    from collectors.gdrive import DriveCollectorService, GoogleDriveAPIClient, RcloneDriveClient
+    from collectors.gdrive import run_drive_collection
 
-    data_dir = repo.db_path.parent
-    auth_method = os.environ.get("GDRIVE_AUTH_METHOD", "oauth").lower()
-    if auth_method == "rclone":
-        client: Any = RcloneDriveClient(os.environ.get("RCLONE_REMOTE_NAME", "gdrive_sameface"))
-    else:
-        cid = os.environ.get("GDRIVE_CLIENT_ID", "")
-        csec = os.environ.get("GDRIVE_CLIENT_SECRET", "")
-        rtok = os.environ.get("GDRIVE_REFRESH_TOKEN", "")
-        if not (cid and csec and rtok):
-            raise RuntimeError("Google Drive OAuth credentials are not configured")
-        client = GoogleDriveAPIClient(cid, csec, rtok)
+    data_dir = getattr(repo, "data_dir", None) or repo.db_path.parent
+    run_drive_collection(repo, storage, data_dir)
 
-    notif = NotificationDispatcher(
-        NotificationConfig(
-            telegram_bot_token=os.environ.get("TELEGRAM_BOT_TOKEN", ""),
-            telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID", ""),
-            smtp_host=os.environ.get("SMTP_HOST", ""),
-            smtp_port=int(os.environ.get("SMTP_PORT", "587") or 587),
-            smtp_user=os.environ.get("SMTP_USER", ""),
-            smtp_password=os.environ.get("SMTP_PASSWORD", ""),
-            email_to=os.environ.get("ALERT_EMAIL_TO", ""),
-            log_path=data_dir / "notifications.jsonl",
-        )
-    )
-    DriveCollectorService(client, repo, storage, data_dir / "staging", notifier=notif).collect_once()
+
+def run_backup(repo: SQLiteArchiveRepository, storage: StorageBackend, dest: str | Path) -> dict[str, object]:
+    """Backup buckets plus the SQLite file (local) or a JSON export of every table (cloud)."""
+    if isinstance(repo, PostgresArchiveRepository):
+        return create_backup_archive(storage, None, dest, db_tables=repo.export_tables())
+    return create_backup_archive(storage, repo.db_path, dest)
 
 
 def process_one_job(
@@ -109,10 +93,13 @@ def process_one_job(
             run_import(payload["source_path"], repo=repo, storage=storage)
         elif job_type == "recalculate_chronology":
             recalculate_archive_chronology(repo)
+            sync_public_assets(repo, storage, media_ids=payload.get("media_ids"))
+        elif job_type == "sync_public_assets":
+            sync_public_assets(repo, storage, media_ids=payload.get("media_ids"))
         elif job_type == "backup_archive":
             ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
             dest = payload.get("backup_path") or str(repo.db_path.parent / "backups" / f"backup-{ts}.zip")
-            create_backup_archive(storage, repo.db_path, dest)
+            run_backup(repo, storage, dest)
         elif job_type == "generate_thumbnails":
             regenerate_thumbnails(repo, storage, media_ids=payload.get("media_ids"))
         elif job_type == "reprocess_alignment":
@@ -128,6 +115,7 @@ def process_one_job(
                 storage,
                 target_size=int(payload.get("target_size", 768)),
                 render_videos=False,
+                full=bool(payload.get("full", False)),
             )
         elif job_type == "render_videos":
             run_archive_processing(
@@ -136,6 +124,7 @@ def process_one_job(
                 target_size=int(payload.get("target_size", 768)),
                 render_videos=True,
                 fps=int(payload.get("fps", 12)),
+                full=bool(payload.get("full", False)),
             )
         elif job_type == "collect_google_drive":
             _run_drive_collection_job(repo, storage)
@@ -151,42 +140,30 @@ def process_one_job(
 
 
 def build_storage_from_env(data_dir: Path) -> StorageBackend:
-    r2_ep = os.environ.get("R2_ENDPOINT_URL", "")
-    r2_key = os.environ.get("R2_ACCESS_KEY_ID", "")
-    if r2_ep and r2_key and "YOUR_ACCOUNT_ID" not in r2_ep and "CHANGE_ME" not in r2_key:
-        return R2StorageBackend(
-            endpoint_url=r2_ep,
-            access_key_id=r2_key,
-            secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
-            bucket_map={
-                "originals": os.environ.get("R2_BUCKET_ORIGINALS", "sameface-originals"),
-                "public-photos": os.environ.get("R2_BUCKET_PUBLIC", "sameface-public-photos"),
-                "processed": os.environ.get("R2_BUCKET_PROCESSED", "sameface-processed"),
-                "films": os.environ.get("R2_BUCKET_FILMS", "sameface-films"),
-                "contact-sheets": os.environ.get("R2_BUCKET_CONTACT_SHEETS", "sameface-contact-sheets"),
-            },
-        )
-    sb_url = os.environ.get("NEXT_PUBLIC_SUPABASE_URL", "")
-    sb_key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
-    if sb_url and sb_key and "YOUR_PROJECT_REF" not in sb_url and "CHANGE_ME" not in sb_key:
-        return SupabaseStorageBackend(
-            supabase_url=sb_url,
-            service_role_key=sb_key,
-        )
-    return LocalBucketStorage(data_dir / "buckets")
+    """Storage matching ARCHIVE_BACKEND (kept for older imports; use storage.buckets.build_storage)."""
+    return build_storage(data_dir)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="SAME.FACE.EVERYDAY autonomous worker & collector runner.")
-    parser.add_argument("--data-dir", default=os.environ.get("ARCHIVE_DATA_DIR", "../../data"))
+    load_dotenv_if_present()
+    parser.add_argument("--data-dir", default=str(default_data_dir()))
     parser.add_argument("--once", action="store_true", help="Run pending jobs once and exit")
     parser.add_argument("--recover-stale-seconds", type=int, default=1800)
+    parser.add_argument(
+        "--poll-drive",
+        action="store_true",
+        default=os.environ.get("WORKER_POLL_DRIVE", "").lower() in ("1", "true", "yes"),
+        help="Also queue a Google Drive collection every polling_interval_seconds (Admin > Settings). "
+        "Use this instead of the systemd timer, e.g. under Docker.",
+    )
     args = parser.parse_args(argv)
 
     configure_structured_logging(os.environ.get("ARCHIVE_LOG_LEVEL", "INFO"))
     data_dir = Path(args.data_dir).resolve()
-    repo = SQLiteArchiveRepository(data_dir / "archive.db")
-    storage = build_storage_from_env(data_dir)
+    repo = build_repository(data_dir)
+    storage = build_storage(data_dir)
+    logger.info("worker started (backend=%s, data_dir=%s)", type(repo).__name__, data_dir)
     worker_id = f"worker-{os.getpid()}"
 
     recovered = recover_stale_jobs(repo, stale_after_seconds=args.recover_stale_seconds)
@@ -202,7 +179,16 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGINT, _stop)
     signal.signal(signal.SIGTERM, _stop)
 
+    last_poll = 0.0
     while running:
+        if args.poll_drive:
+            try:
+                interval = int(repo.get_settings().get("polling_interval_seconds") or 21600)
+            except Exception:
+                interval = 21600
+            if time.monotonic() - last_poll >= max(interval, 300):
+                repo.enqueue_job("collect_google_drive", {"source": "worker_schedule"}, max_attempts=1)
+                last_poll = time.monotonic()
         did_work = process_one_job(repo, storage, worker_id)
         if args.once and not did_work:
             break

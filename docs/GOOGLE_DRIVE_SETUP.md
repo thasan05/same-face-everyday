@@ -2,6 +2,9 @@
 
 Instagram Accounts Center exports monthly ZIP archives (or extracted folders) to a designated Google Drive folder. The archive engine polls this folder every 6 hours without deleting source exports.
 
+The folder comes from **Admin > Settings > Google Drive Export Folder ID**; when that is empty,
+`GDRIVE_FOLDER_ID` from `.env` is used.
+
 ## Option A: Official Google Drive API (OAuth Refresh Token)
 
 1. In Google Cloud Console, enable the **Google Drive API**.
@@ -19,29 +22,42 @@ Instagram Accounts Center exports monthly ZIP archives (or extracted folders) to
 
 ## Option B: `rclone` Remote
 
-1. On the Linux VPS, run `rclone config` to create a read-only `drive` remote named `gdrive_sameface`.
+1. On the computer that runs the archive engine, run `rclone config` to create a read-only `drive` remote named `gdrive_sameface`.
 2. Configure `.env`:
    ```env
    GDRIVE_AUTH_METHOD=rclone
    RCLONE_REMOTE_NAME=gdrive_sameface
    GDRIVE_FOLDER_ID=InstagramExports
+   # optional prefix inside the remote
+   RCLONE_REMOTE_BASE_PATH=
    ```
+   `GDRIVE_FOLDER_ID` is a folder path inside the remote here; files are fetched from
+   `gdrive_sameface:InstagramExports/<file>`.
 
-## Persistent 6-Hour Collection (Linux `systemd`)
+## Notifications
 
-Install the provided units from `infrastructure/systemd/`:
+`TELEGRAM_*`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `ALERT_EMAIL_TO` and
+`NOTIFICATION_CHANNEL` (`telegram`, `email`, `both` or `none`) are read by every collector run.
 
-```bash
-sudo cp infrastructure/systemd/sameface-collector.service /etc/systemd/system/
-sudo cp infrastructure/systemd/sameface-collector.timer /etc/systemd/system/
-sudo cp infrastructure/systemd/sameface-worker.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now sameface-collector.timer sameface-worker.service
-```
-
-Verify next scheduled trigger:
+## Run it by hand
 
 ```bash
-systemctl list-timers sameface-collector.timer
-journalctl -u sameface-collector.service -f
+npm run archive                  # queued jobs + Drive collection + processing (cli.py cycle)
+npm run archive -- collect       # only poll Drive and import; exit code 1 if an export failed
 ```
+
+## Every 6 hours on your computer (no server)
+
+```bash
+npm run archive:install-task     # Windows scheduled task: every 6 hours and at sign-in
+```
+
+The task catches up after the computer was off or asleep, and writes to
+`data\logs\archive-cycle.log`. Remove it with `npm run archive:remove-task`. On macOS/Linux use
+cron: `0 */6 * * * cd /path/to/repo && npm run archive`.
+
+**Poll Google Drive Now** on the hosted admin queues a collection that runs on the next engine run.
+(An always-on Linux server could use `infrastructure/systemd` or Docker instead; not needed.)
+
+Interrupted downloads restart from the beginning on the next run (a complete `.part` file of the
+right size is reused); every ZIP is checked against Drive's size and MD5 before import.

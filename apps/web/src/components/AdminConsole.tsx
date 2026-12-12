@@ -1052,6 +1052,13 @@ export function AdminConsole({ initialData }: { initialData: AdminOverviewPayloa
             <p className="mt-1 text-xs text-[var(--muted)]">
               Dry-run inspect any monthly Meta/Instagram export ZIP before committing records to the archive.
             </p>
+            {data.capabilities?.serverless ? (
+              <p className="mt-4 rounded-md border border-amber-500/40 bg-amber-500/5 p-3 text-xs text-amber-300">
+                ZIP uploads are not available on the hosted site (4.5 MB request limit, no Python). Put the export
+                in the Google Drive folder and press <strong>Poll Google Drive Now</strong>, or run{" "}
+                <code>npm run archive -- import &lt;zip&gt;</code> on your computer.
+              </p>
+            ) : (
             <form onSubmit={handlePreviewZip} className="mt-4 flex flex-wrap items-center gap-3">
               <input
                 type="file"
@@ -1069,6 +1076,7 @@ export function AdminConsole({ initialData }: { initialData: AdminOverviewPayloa
                 <span>{importBusy ? "Inspecting..." : "Preview Export"}</span>
               </button>
             </form>
+            )}
 
             {importPreview && (
               <div className="mt-5 space-y-4 rounded-lg border border-[var(--line)] bg-[var(--bg)] p-4">

@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { afterAdminPhotoChange } from "@/lib/admin-actions";
 import { requireAdminSession } from "@/lib/admin-auth";
 import { applyAdminPhotoUpdate } from "@/lib/archive-store";
 
@@ -26,5 +27,8 @@ export async function PATCH(
   if (!ok) {
     return NextResponse.json({ error: "Photo not found" }, { status: 404 });
   }
-  return NextResponse.json({ ok: true });
+  // Keep the rest of the archive consistent with this edit (missing days, duplicates,
+  // public copies), the same way the engine does after an override.
+  const followUp = await afterAdminPhotoChange(mediaId, body.publicationStatus, auth.actor);
+  return NextResponse.json({ ok: true, followUp });
 }

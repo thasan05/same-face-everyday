@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { NextRequest, NextResponse } from "next/server";
-import { resolveDataDir } from "@/lib/archive-store";
+import { isUnpublishedPhotoKey, resolveDataDir } from "@/lib/archive-store";
 
 const PUBLIC_BUCKETS = new Set(["public-photos", "processed", "films", "contact-sheets"]);
 
@@ -28,6 +28,11 @@ export async function GET(
     return NextResponse.json({ error: "Invalid asset key" }, { status: 400 });
   }
 
+  // Copies of hidden, pending or unverified photos are never served, even by direct URL.
+  if (await isUnpublishedPhotoKey(bucket, relKey)) {
+    return NextResponse.json({ error: "Asset not found" }, { status: 404 });
+  }
+
   const bucketRoot = path.resolve(resolveDataDir(), "buckets", bucket);
   const fullPath = path.resolve(bucketRoot, relKey);
   if (!fullPath.startsWith(bucketRoot + path.sep)) {
@@ -47,10 +52,15 @@ export async function GET(
 
   const range = req.headers.get("range");
   if (range && stat.size > 0) {
-    const match = /^bytes=(\d*)-(\d*)$/.exec(range);
-    if (match) {
-      const start = match[1] ? Number(match[1]) : 0;
-      const end = match[2] ? Math.min(Number(match[2]), stat.size - 1) : stat.size - 1;
+    const parsed = parseByteRange(range, stat.size);
+    if (parsed === "unsatisfiable") {
+      return new NextResponse(null, {
+        status: 416,
+        headers: { "Content-Range": `bytes */${stat.size}`, "Accept-Ranges": "bytes" },
+      });
+    }
+    if (parsed) {
+      const { start, end } = parsed;
       const chunkSize = end - start + 1;
       const fd = fs.openSync(fullPath, "r");
       const buffer = Buffer.alloc(chunkSize);
@@ -82,4 +92,31 @@ export async function GET(
       "Cache-Control": "public, max-age=3600",
     },
   });
+}
+
+/**
+ * Parse a single "bytes=start-end" range. Returns null to ignore the header (serve the
+ * whole file), or "unsatisfiable" for a range that cannot be served (416).
+ */
+function parseByteRange(header: string, size: number): { start: number; end: number } | "unsatisfiable" | null {
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+  if (!match) return null;
+  const [, rawStart, rawEnd] = match;
+  if (!rawStart && !rawEnd) return "unsatisfiable";
+  let start: number;
+  let end: number;
+  if (!rawStart) {
+    // Suffix range: the last N bytes.
+    const suffix = Number(rawEnd);
+    if (!Number.isSafeInteger(suffix) || suffix === 0) return "unsatisfiable";
+    start = Math.max(0, size - suffix);
+    end = size - 1;
+  } else {
+    start = Number(rawStart);
+    end = rawEnd ? Math.min(Number(rawEnd), size - 1) : size - 1;
+  }
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start >= size || start > end) {
+    return "unsatisfiable";
+  }
+  return { start, end };
 }

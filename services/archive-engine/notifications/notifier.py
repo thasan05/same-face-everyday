@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.message import EmailMessage
 import json
+import os
 from pathlib import Path
 import smtplib
 from typing import Any, Callable
@@ -37,6 +38,34 @@ class NotificationConfig:
     email_to: str = ""
     enabled_events: set[str] = field(default_factory=lambda: set(NOTIFICATION_EVENTS))
     log_path: Path | None = None
+
+    @classmethod
+    def from_env(cls, log_path: Path | None = None) -> "NotificationConfig":
+        """Build the config from environment variables.
+
+        NOTIFICATION_CHANNEL picks the outbound channels: `telegram`, `email`, `both`
+        (or a comma list), or `none` for the local log only. Unset or unrecognised means
+        every channel that has credentials.
+        """
+        channel_raw = os.environ.get("NOTIFICATION_CHANNEL", "").strip().lower()
+        channels = {c.strip() for c in channel_raw.replace("+", ",").split(",") if c.strip()}
+        if "both" in channels or "all" in channels:
+            channels = {"telegram", "email"}
+        known = channels & {"telegram", "email", "none"}
+        use_telegram = not known or "telegram" in known
+        use_email = not known or "email" in known
+        port_raw = os.environ.get("SMTP_PORT", "").strip()
+        return cls(
+            telegram_bot_token=os.environ.get("TELEGRAM_BOT_TOKEN", "") if use_telegram else "",
+            telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID", "") if use_telegram else "",
+            smtp_host=os.environ.get("SMTP_HOST", "") if use_email else "",
+            smtp_port=int(port_raw) if port_raw.isdigit() else 587,
+            smtp_user=os.environ.get("SMTP_USER", ""),
+            smtp_password=os.environ.get("SMTP_PASSWORD", ""),
+            email_from=os.environ.get("ALERT_EMAIL_FROM", "") or os.environ.get("SMTP_USER", "") or "archive@samefaceeveryday.local",
+            email_to=os.environ.get("ALERT_EMAIL_TO", "") if use_email else "",
+            log_path=log_path,
+        )
 
 
 @dataclass(frozen=True)

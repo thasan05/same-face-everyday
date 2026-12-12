@@ -1,0 +1,23 @@
+{
+  "description": "Owner-verified corrections from the November 2026 export review. Apply with: python cli.py apply-overrides overrides/2026-11-owner-fixes.json",
+  "overrides": [
+    {
+      "media_id": "18122634008513918",
+      "day_number": 276,
+      "capture_date": "2026-10-03",
+      "reason": "Owner verified Day 276 capture date is October 3, 2026 (caption typo: September 03)"
+    },
+    {
+      "media_id": "18124887451922692",
+      "day_number": 288,
+      "capture_date": "2026-10-15",
+      "reason": "Owner confirmed Day 288 capture date is October 15, 2026"
+    },
+    {
+      "media_id": "17887006020653254",
+      "day_number": 298,
+      "capture_date": "2026-10-25",
+      "reason": "Owner corrected Day 288 caption typo to Day 298 (October 25, 2026)"
+    }
+  ]
+}

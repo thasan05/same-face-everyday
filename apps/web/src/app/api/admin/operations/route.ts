@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireAdminSession } from "@/lib/admin-auth";
 import { enqueueAdminJob, updateAdminSettings } from "@/lib/archive-store";
 import { runArchiveEngineCli } from "@/lib/engine-runner";
+import { isServerlessRuntime, SERVERLESS_WORKER_NOTE } from "@/lib/runtime";
 
 export async function POST(req: NextRequest) {
   const auth = await requireAdminSession();
@@ -18,7 +19,9 @@ export async function POST(req: NextRequest) {
   const jobId = await enqueueAdminJob(body.jobType, body.payload ?? {}, auth.actor);
   let executedNow = false;
   let workerError: string | null = null;
-  if (body.runNow) {
+  if (body.runNow && isServerlessRuntime()) {
+    workerError = SERVERLESS_WORKER_NOTE;
+  } else if (body.runNow) {
     try {
       await runArchiveEngineCli(["run-worker-once"], 180_000);
       executedNow = true;

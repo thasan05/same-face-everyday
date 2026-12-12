@@ -9,6 +9,12 @@
     "dev": "npm run dev --workspace=apps/web",
     "build": "npm run build --workspace=apps/web",
     "typecheck": "npm run typecheck --workspace=apps/web",
-    "test": "npm run test --workspace=apps/web"
+    "test": "npm run test --workspace=apps/web",
+    "archive": "node scripts/archive.mjs",
+    "archive:install-task": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows/install-archive-task.ps1",
+    "archive:remove-task": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows/remove-archive-task.ps1"
+  },
+  "engines": {
+    "node": ">=22.5"
   }
 }

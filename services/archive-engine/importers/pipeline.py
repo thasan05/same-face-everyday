@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date
 import hashlib
 import io
+import json
+import logging
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -24,23 +27,12 @@ from storage.buckets import StorageBackend
 from storage.db import SQLiteArchiveRepository
 
 
-OWNER_NOV2026_FIXES: dict[str, tuple[int, date, str]] = {
-    "18122634008513918": (
-        276,
-        date(2026, 10, 3),
-        "Owner verified Day 276 capture date is October 3, 2026 (caption typo: September 03)",
-    ),
-    "18124887451922692": (
-        288,
-        date(2026, 10, 15),
-        "Owner confirmed Day 288 capture date is October 15, 2026",
-    ),
-    "17887006020653254": (
-        298,
-        date(2026, 10, 25),
-        "Owner corrected Day 288 caption typo to Day 298 (October 25, 2026)",
-    ),
-}
+logger = logging.getLogger("sameface.import")
+
+PUBLIC_PHOTO_ASSET_KINDS = ("display", "thumbnail", "aligned")
+
+OWNER_FIXES_DIR = Path(__file__).resolve().parents[1] / "overrides"
+NOV2026_FIXES_FILE = OWNER_FIXES_DIR / "2026-11-owner-fixes.json"
 
 
 @dataclass
@@ -261,74 +253,69 @@ def run_import(
 
         added = 0
         skipped = 0
-        staged_assets: list[tuple[str, list[dict[str, Any]]]] = []
+        unchanged = 0
+        originals_preserved: list[str] = []
+        assets_by_media: dict[str, list[dict[str, Any]]] = {}
+        raw_cache: dict[str, bytes] = {}
 
         existing_photos = {p["instagram_media_id"]: p for p in repo.list_photos()}
+        photo_media_by_id = {p["id"]: p["instagram_media_id"] for p in existing_photos.values()}
+        existing_originals: dict[str, dict[str, Any]] = {}
+        for a in repo.list_assets(["original"]):
+            mid = photo_media_by_id.get(a.get("photo_id") or "")
+            if mid:
+                existing_originals[mid] = a
 
         for media_id, post in posts_by_id.items():
+            prior_photo = existing_photos.get(media_id)
+            prior_original = existing_originals.get(media_id)
+            if (
+                prior_photo is not None
+                and prior_original is not None
+                and post.sha256
+                and prior_photo["sha256"] == post.sha256
+                and prior_original["sha256"] == post.sha256
+            ):
+                # Monthly exports are cumulative: an unchanged photo needs no upload or re-encode.
+                unchanged += 1
+                assets_by_media[media_id] = []
+                continue
+
             raw_bytes = _read_raw_media_bytes(src_path, loaded.account_root_prefix, post.media_path)
             actual_sha = hashlib.sha256(raw_bytes).hexdigest()
             if post.sha256 and actual_sha != post.sha256:
                 raise ValueError(f"Checksum mismatch for {post.media_path}")
 
+            if prior_original is not None and prior_original["sha256"] != actual_sha:
+                # Originals are immutable: keep the archived file and flag the difference.
+                originals_preserved.append(media_id)
+                assets_by_media[media_id] = []
+                post.private_metadata["_dhash"] = compute_dhash(raw_bytes)
+                continue
+
             ext = PurePosixPath(post.media_path).suffix.lower() or ".jpg"
             orig_key = f"{media_id}{ext}"
-            if not storage.exists("originals", orig_key):
-                orig_obj = storage.put_bytes("originals", orig_key, raw_bytes, content_type="image/jpeg")
+            if prior_original is not None and storage.exists("originals", prior_original["storage_key"]):
+                orig_asset = {k: prior_original[k] for k in ("storage_key", "byte_size", "sha256")}
             else:
                 orig_obj = storage.put_bytes("originals", orig_key, raw_bytes, content_type="image/jpeg")
+                orig_asset = {"storage_key": orig_obj.key, "byte_size": orig_obj.byte_size, "sha256": orig_obj.sha256}
 
-            dhash = compute_dhash(raw_bytes)
-            disp_bytes, disp_size, thumb_bytes, thumb_size = generate_sanitized_variants(raw_bytes)
-            disp_key = f"display/{media_id}.jpg"
-            thumb_key = f"thumb/{media_id}.jpg"
-            disp_obj = storage.put_bytes("public-photos", disp_key, disp_bytes, content_type="image/jpeg")
-            thumb_obj = storage.put_bytes("public-photos", thumb_key, thumb_bytes, content_type="image/jpeg")
-
-            staged_assets.append(
-                (
-                    media_id,
-                    [
-                        {
-                            "asset_kind": "original",
-                            "bucket": "originals",
-                            "storage_key": orig_obj.key,
-                            "mime_type": "image/jpeg",
-                            "width": post.dimensions[0] if post.dimensions else None,
-                            "height": post.dimensions[1] if post.dimensions else None,
-                            "byte_size": orig_obj.byte_size,
-                            "sha256": orig_obj.sha256,
-                            "is_public": False,
-                        },
-                        {
-                            "asset_kind": "display",
-                            "bucket": "public-photos",
-                            "storage_key": disp_obj.key,
-                            "mime_type": "image/jpeg",
-                            "width": disp_size[0],
-                            "height": disp_size[1],
-                            "byte_size": disp_obj.byte_size,
-                            "sha256": disp_obj.sha256,
-                            "is_public": True,
-                        },
-                        {
-                            "asset_kind": "thumbnail",
-                            "bucket": "public-photos",
-                            "storage_key": thumb_obj.key,
-                            "mime_type": "image/jpeg",
-                            "width": thumb_size[0],
-                            "height": thumb_size[1],
-                            "byte_size": thumb_obj.byte_size,
-                            "sha256": thumb_obj.sha256,
-                            "is_public": True,
-                        },
-                    ],
-                )
-            )
-            post_dhash = dhash
-            post.private_metadata["_dhash"] = post_dhash
-
-        assets_by_media = dict(staged_assets)
+            raw_cache[media_id] = raw_bytes
+            post.private_metadata["_dhash"] = compute_dhash(raw_bytes)
+            assets_by_media[media_id] = [
+                {
+                    "asset_kind": "original",
+                    "bucket": "originals",
+                    "storage_key": orig_asset["storage_key"],
+                    "mime_type": "image/jpeg",
+                    "width": post.dimensions[0] if post.dimensions else None,
+                    "height": post.dimensions[1] if post.dimensions else None,
+                    "byte_size": orig_asset["byte_size"],
+                    "sha256": orig_asset["sha256"],
+                    "is_public": False,
+                }
+            ]
 
         with repo.transaction() as conn:
             for media_id, post in posts_by_id.items():
@@ -399,6 +386,19 @@ def run_import(
                 auto_publish_verified=auto_publish_verified,
             )
 
+            # Public copies for new or changed photos that are published after this import.
+            # Done inside the transaction so a storage outage rolls the whole import back.
+            if raw_cache:
+                visible_rows = conn.execute(
+                    "SELECT id, instagram_media_id, publication_status, verification_status FROM photos"
+                ).fetchall()
+                for row in visible_rows:
+                    row_d = dict(row)
+                    if row_d["instagram_media_id"] in raw_cache and is_publicly_visible(row_d):
+                        write_public_variants(
+                            repo, storage, row_d, raw_cache[row_d["instagram_media_id"]], conn=conn
+                        )
+
             status = "completed_with_warnings" if chron_report.warnings else "completed"
             summary = {
                 "unique_posts": len(loaded.posts),
@@ -407,6 +407,8 @@ def run_import(
                 "duplicate_days": {str(k): v for k, v in chron_report.duplicate_days.items()},
                 "verified_count": chron_report.verified_count,
                 "conflict_count": chron_report.conflict_count,
+                "unchanged_photos": unchanged,
+                "originals_preserved": originals_preserved,
             }
             repo.finalize_import(
                 conn,
@@ -418,6 +420,13 @@ def run_import(
                 warnings_count=len(chron_report.warnings),
                 audit_summary=summary,
             )
+
+        # Remove public copies of photos that are no longer published, and rebuild copies for
+        # older photos this import just published. Deletes happen only after the commit.
+        try:
+            sync_public_assets(repo, storage)
+        except Exception as exc:  # the import itself is committed; the next sync retries
+            logger.warning("public asset sync after import %s failed: %s", import_id, exc)
 
         return ImportRunResult(
             import_id=import_id,
@@ -505,10 +514,12 @@ def _sync_chronology_in_tx(
 
 def recalculate_archive_chronology(
     repo: SQLiteArchiveRepository,
-    auto_publish_verified: bool = True,
+    auto_publish_verified: bool | None = None,
 ) -> dict[str, Any]:
     """Re-evaluate archive chronology after manual overrides or setting updates."""
     settings = repo.get_settings()
+    if auto_publish_verified is None:
+        auto_publish_verified = bool(settings["publication_defaults"].get("auto_publish_verified", True))
     start_date = date.fromisoformat(settings["project_start_date"])
     overrides = _load_active_overrides(repo)
     with repo.transaction() as conn:
@@ -556,16 +567,151 @@ def apply_owner_nov2026_fixes(
     repo: SQLiteArchiveRepository,
     actor: str = "owner",
 ) -> dict[str, Any]:
-    """Persist the owner's verified corrections for Days 276, 288, and 298."""
+    """Apply the owner's November 2026 corrections (Days 276, 288, 298) from overrides/."""
+    return apply_override_file(repo, NOV2026_FIXES_FILE, actor=actor)
+
+
+def is_publicly_visible(photo: dict[str, Any]) -> bool:
+    return photo.get("publication_status") == "published" and photo.get("verification_status") == "verified"
+
+
+def original_storage_key(photo: dict[str, Any], assets: list[dict[str, Any]]) -> str:
+    """Key of the photo's original in the `originals` bucket (falls back to <media_id>.jpg)."""
+    for a in assets:
+        if a.get("asset_kind") == "original" and a.get("bucket") == "originals":
+            return str(a["storage_key"])
+    return f"{photo['instagram_media_id']}.jpg"
+
+
+def write_public_variants(
+    repo: SQLiteArchiveRepository,
+    storage: StorageBackend,
+    photo: dict[str, Any],
+    raw_bytes: bytes,
+    conn: Any = None,
+) -> None:
+    """Store EXIF-free display + thumbnail copies for a published photo and record them."""
+    mid = photo["instagram_media_id"]
+    disp_bytes, disp_size, thumb_bytes, thumb_size = generate_sanitized_variants(raw_bytes)
+    disp_obj = storage.put_bytes("public-photos", f"display/{mid}.jpg", disp_bytes, content_type="image/jpeg")
+    thumb_obj = storage.put_bytes("public-photos", f"thumb/{mid}.jpg", thumb_bytes, content_type="image/jpeg")
+    if conn is not None:
+        _record_variant_rows(repo, conn, photo, disp_obj, disp_size, thumb_obj, thumb_size)
+        return
+    with repo.transaction() as tx:
+        _record_variant_rows(repo, tx, photo, disp_obj, disp_size, thumb_obj, thumb_size)
+
+
+def _record_variant_rows(
+    repo: SQLiteArchiveRepository,
+    conn: Any,
+    photo: dict[str, Any],
+    disp_obj: Any,
+    disp_size: tuple[int, int],
+    thumb_obj: Any,
+    thumb_size: tuple[int, int],
+) -> None:
+    if True:
+        for kind, obj, size in (("display", disp_obj, disp_size), ("thumbnail", thumb_obj, thumb_size)):
+            repo.upsert_asset_in_tx(
+                conn,
+                {
+                    "photo_id": photo["id"],
+                    "asset_kind": kind,
+                    "bucket": "public-photos",
+                    "storage_key": obj.key,
+                    "mime_type": "image/jpeg",
+                    "width": size[0],
+                    "height": size[1],
+                    "byte_size": obj.byte_size,
+                    "sha256": obj.sha256,
+                    "is_public": True,
+                },
+            )
+
+
+def sync_public_assets(
+    repo: SQLiteArchiveRepository,
+    storage: StorageBackend,
+    media_ids: list[str] | None = None,
+    raw_cache: dict[str, bytes] | None = None,
+) -> dict[str, int]:
+    """Keep public buckets in step with publication status.
+
+    Hidden, archived, pending or unverified photos lose their display, thumbnail and
+    aligned copies (objects and rows), so a guessed URL returns nothing. Published
+    photos that lack display/thumbnail copies get them rebuilt from the original.
+    Aligned portraits for re-published photos come back on the next `process` run.
+    """
+    raw_cache = raw_cache or {}
+    targets = set(media_ids) if media_ids else None
+    assets_by_photo: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for a in repo.list_assets(["original", *PUBLIC_PHOTO_ASSET_KINDS]):
+        if a.get("photo_id"):
+            assets_by_photo[a["photo_id"]].append(a)
+
+    removed = 0
+    created = 0
+    for photo in repo.list_photos():
+        mid = photo["instagram_media_id"]
+        if targets is not None and mid not in targets:
+            continue
+        assets = assets_by_photo.get(photo["id"], [])
+        if not is_publicly_visible(photo):
+            for a in assets:
+                if a["asset_kind"] in PUBLIC_PHOTO_ASSET_KINDS:
+                    storage.delete(a["bucket"], a["storage_key"])
+                    repo.delete_asset(a["id"])
+                    removed += 1
+            continue
+        kinds = {a["asset_kind"] for a in assets}
+        if "display" in kinds and "thumbnail" in kinds and mid not in raw_cache:
+            continue
+        raw = raw_cache.get(mid)
+        if raw is None:
+            key = original_storage_key(photo, assets)
+            if not storage.exists("originals", key):
+                logger.warning("no original for published photo %s; cannot build public copies", mid)
+                continue
+            raw = storage.get_bytes("originals", key)
+        write_public_variants(repo, storage, photo, raw)
+        created += 1
+    return {"public_copies_removed": removed, "public_copies_created": created}
+
+
+def load_override_file(path: str | Path) -> list[dict[str, Any]]:
+    """Read owner overrides from JSON: a list of {media_id, day_number, capture_date, reason}."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    items = data.get("overrides", data) if isinstance(data, dict) else data
+    out: list[dict[str, Any]] = []
+    for item in items:
+        out.append(
+            {
+                "media_id": str(item["media_id"]),
+                "day_number": int(item["day_number"]) if item.get("day_number") is not None else None,
+                "capture_date": date.fromisoformat(item["capture_date"]) if item.get("capture_date") else None,
+                "caption": item.get("caption"),
+                "reason": str(item.get("reason") or "Owner override"),
+            }
+        )
+    return out
+
+
+def apply_override_file(
+    repo: SQLiteArchiveRepository,
+    path: str | Path,
+    actor: str = "owner",
+) -> dict[str, Any]:
+    """Apply every override in a JSON file, then recalculate chronology once."""
     existing = _load_active_overrides(repo)
-    for media_id, (day_num, cap_date, reason) in OWNER_NOV2026_FIXES.items():
-        prev_ov = existing.get(media_id)
+    for ov in load_override_file(path):
+        prev = existing.get(ov["media_id"])
         repo.upsert_override(
-            instagram_media_id=media_id,
-            corrected_day_number=day_num,
-            corrected_capture_date=cap_date.isoformat(),
-            corrected_caption=prev_ov.corrected_caption if prev_ov else None,
-            reason=reason,
+            instagram_media_id=ov["media_id"],
+            corrected_day_number=ov["day_number"],
+            corrected_capture_date=ov["capture_date"].isoformat() if ov["capture_date"] else None,
+            corrected_caption=ov["caption"] if ov["caption"] is not None else (prev.corrected_caption if prev else None),
+            reason=ov["reason"],
             resolved_by=actor,
         )
     return recalculate_archive_chronology(repo, auto_publish_verified=True)

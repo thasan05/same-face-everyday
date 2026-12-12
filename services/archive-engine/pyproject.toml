@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sameface-archive-engine"
-version = "0.2.0"
+version = "0.3.0"
 description = "Permanent autonomous archive engine, caption parser, importer, chronology validator, storage layer, Drive collector, and CV/video pipeline for SAME.FACE.EVERYDAY."
 requires-python = ">=3.11"
 dependencies = [
@@ -17,6 +17,22 @@ dependencies = [
   "google-api-python-client>=2.120",
   "google-auth-oauthlib>=1.2",
 ]
+
+[tool.setuptools]
+# Flat layout: list the packages explicitly so `pip install -e .` works.
+packages = [
+  "collectors",
+  "importers",
+  "notifications",
+  "parsers",
+  "processing",
+  "reports",
+  "storage",
+]
+py-modules = ["cli", "archive_env"]
+
+[tool.setuptools.package-data]
+storage = ["sqlite_schema.sql"]
 
 [project.optional-dependencies]
 dev = [
