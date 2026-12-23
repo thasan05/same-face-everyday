@@ -1,6 +1,7 @@
 """TDD tests for Google Drive collector, interrupted-download recovery, worker crash recovery, and notifications."""
 
 import hashlib
+import os
 from pathlib import Path
 import zipfile
 import pytest
