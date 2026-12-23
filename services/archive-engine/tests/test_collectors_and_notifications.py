@@ -139,6 +139,18 @@ def test_collector_recovers_from_drive_outage_and_interrupted_download_and_skips
     assert client.download_calls == dl_before
 
 
+def test_collector_clears_a_lock_left_by_a_run_that_was_cut_off(tmp_path):
+    repo = SQLiteArchiveRepository(tmp_path / "archive.db")
+    service = DriveCollectorService(FakeDriveClient({}), repo, LocalBucketStorage(tmp_path / "buckets"), tmp_path / "staging")
+    service.lock_path.write_text("123 2026-12-01T00:00:00+00:00\n")
+    with pytest.raises(RuntimeError, match="already held"):
+        service.collect_once(folder_id="folder")
+    old = service.lock_path.stat().st_mtime - 4 * 3600
+    os.utime(service.lock_path, (old, old))
+    assert service.collect_once(folder_id="folder").exports_seen == 0
+    assert not service.lock_path.exists()
+
+
 def test_collector_handles_invalid_zip_gracefully_and_notifies_failure(tmp_path):
     repo = SQLiteArchiveRepository(tmp_path / "archive.db")
     repo.update_settings({"gdrive_folder_id": "folder-123"})

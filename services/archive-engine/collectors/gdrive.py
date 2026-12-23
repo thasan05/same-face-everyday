@@ -28,6 +28,10 @@ from storage.buckets import StorageBackend
 from storage.db import SQLiteArchiveRepository
 
 
+# Longer than any run: the Windows task is stopped after 2 hours.
+STALE_LOCK_SECONDS = 3 * 3600
+
+
 @dataclass(frozen=True)
 class DriveExportItem:
     """Represents a ZIP file or folder found inside the configured Drive folder."""
@@ -350,6 +354,11 @@ class DriveCollectorService:
             with os.fdopen(fd, "w") as fh:
                 fh.write(f"{os.getpid()} {datetime.now(timezone.utc).isoformat()}\n")
         except FileExistsError as exc:
+            # A run cut off by a shutdown or the task's 2-hour limit leaves its lock behind. Without this,
+            # every later run would stop here and no new export would ever be collected.
+            if time.time() - self.lock_path.stat().st_mtime > STALE_LOCK_SECONDS:
+                self.lock_path.unlink()
+                return self._acquire_lock()
             raise RuntimeError(f"Collector lock already held at {self.lock_path}") from exc
 
     def _release_lock(self) -> None:
