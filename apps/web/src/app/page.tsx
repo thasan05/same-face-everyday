@@ -52,7 +52,7 @@ export default async function HomePage() {
               </dd>
             </div>
             <div>
-              <dt className="text-xs text-[var(--muted)]">Current Day</dt>
+              <dt className="text-xs text-[var(--muted)]">Latest Day</dt>
               <dd className="font-mono-index mt-1 text-sm font-medium sm:text-base">
                 Day {String(stats.currentDayNumber).padStart(3, "0")}
               </dd>
